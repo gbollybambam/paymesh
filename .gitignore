@@ -1,0 +1,27 @@
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# PHP / Laravel
+vendor/
+.phpunit.cache/
+.phpunit.result.cache
+storage/logs/
+storage/framework/cache/
+storage/framework/sessions/
+storage/framework/views/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+coverage/
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+*.log
