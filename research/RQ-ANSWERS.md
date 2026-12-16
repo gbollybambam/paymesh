@@ -8,51 +8,89 @@ Rule: stop a question when you can write its "Done when" line. Time boxes are a 
 
 ### RQ1. Idempotency (90 min)
 Feeds: idempotency table design, payload fingerprint.
+
 Sources:
 - https://docs.stripe.com/api/idempotent_requests
 - https://brandur.org/idempotency-keys
 - https://github.com/brandur/rocket-rides-atomic
+
 Done when: I can say what is stored and when, what happens with the same key and a different payload, when keys expire, and what happens with two parallel requests on one key.
+
 Answer:
--
+- **What is stored and when:** Claim the key up front when a request starts (scoped by merchant/mode/method/path/key) with a canonical payload fingerprint (e.g., SHA-256 hash of normalized parameters), status (`in_progress`), and lease/lock timestamp so concurrent duplicates see it immediately. Once execution finishes, persist the response status code and response body with status `completed`. Keep business records (`payments`, `payment_attempts`, wallet/transaction rows) independent of and longer-lived than the idempotency table.
+- **Same key and a different payload:** Reject the request with an idempotency mismatch error (`idempotency_error`) because the payload fingerprint differs from the stored record.
+- **When keys expire:** Keys are kept for at least 24 hours (Stripe v1 baseline) before pruning; after pruning, the key may be treated as a new request. Never rely on key expiry alone to protect settled money—use payment state machines, unique references, and wallet/transaction constraints.
+- **Two parallel requests on one key:** Only one request claims the key and executes; the concurrent duplicate hits an `in_progress` record and returns a conflict error (`409` `idempotency_error`) instead of executing twice. If a winning worker dies mid-flight, lease/recovery rules plus payment attempt verification prevent a dead lock or duplicate external charge.
+
 Open questions:
--
+- Exact key lease/stale-lock recovery window before allowing recovery/re-check (`D-001`).
+- Exact canonicalization rules for nested JSON/arrays/query params when computing the payload fingerprint (`D-002`).
+- Whether `422` validation errors before external calls clear/release the key or store a failed/validation outcome.
 
 ### RQ2. Webhooks (90 min)
 Feeds: inbound verification, outbound signing, retry rules.
+
 Sources:
 - https://docs.stripe.com/webhooks
 - https://docs.stripe.com/events/manage-webhook-endpoints
 - https://paystack.com/docs/v2/developer-tools/integration/webhooks
+
 Done when: I know how signing works (raw body, HMAC, timestamp), the retry rules, how duplicates and out-of-order events are handled.
+
 Check: which Paystack signature header does my account send? Is the old one deprecated?
+
 Answer:
--
+- **How signing works (raw body, HMAC, timestamp):** Compute the HMAC over `<timestamp>.<raw_request_body>` using the exact raw bytes received before any JSON parsing/re-serialization, compare with constant-time equality, and reject timestamps outside the allowed tolerance window (such as 300 seconds) to prevent replay attacks. Support multiple candidate signatures/keys during secret rotation windows.
+- **Retry rules:** Non-2xx responses and timeouts trigger automatic retries over hours or up to days (e.g., Paystack retries live failures every 3 minutes for the first 4 attempts, then hourly for up to 72 hours, with a 30-second timeout). Return `200` quickly after durable receipt/enqueue, make handlers retry-safe, and stop retrying once a `2xx` is returned.
+- **Duplicates and out-of-order events:** Deduplicate by unique event ID (`evt_...` for outbound; provider event ID / `(provider, event_id)` for inbound) and enforce idempotent state/balance transitions so retries are safe no-ops. Do not rely on arrival order—guard transitions with a strict state machine, version/timestamp checks, and/or state verification so late or out-of-order events cannot corrupt or regress state.
+- **Paystack signature header check:** Paystack uses `Paystack-Signature` (`t=<unix>,v1=<key_id>:<hex_hmac_sha512>` over `<t>.<raw_body>` keyed with a `whsec_...` webhook signing secret, separate for test and live). The older `X-Paystack-Signature` header (HMAC-SHA512 of raw body keyed with the API secret key, with no timestamp) is **deprecated**—verify `Paystack-Signature` once active for your mode, and keep `X-Paystack-Signature` verification only while still relying on the secret key before rotating to a signing secret.
+
 Open questions:
--
+- Exact timestamp tolerance window (e.g., 300 seconds) and secret overlap duration for PayMesh outbound webhooks (`D-007`).
+- Backoff schedule, max attempts, and dead-letter/manual replay behavior for failed outbound deliveries (`D-007`, `D-008`).
+- Confirm on the Paystack Dashboard whether `Paystack-Signature` (`whsec_...`) is already active on test and live modes for this account.
 
 ### RQ3. Payment states and verification (60 min)
 Feeds: state machine, "never trust a redirect or webhook alone" rule.
+
 Sources:
 - https://paystack.com/docs/payments/verify-payments/
+
 Done when: I can draw my state machine (INITIALIZED, PENDING, PROCESSING, SUCCESS, FAILED, CANCELLED, EXPIRED) with allowed moves only.
+
 Answer:
--
+- **Never trust a redirect or webhook alone:** Browser redirects can be tampered with, dropped, or never reached, and webhooks can arrive out of order, be duplicated, or not cover every outcome. Always verify authoritatively on the server (`GET /transaction/verify/:reference` for Paystack) and check `data.status`, `data.amount`, and `data.currency` against the stored payment record under a DB lock before granting value or crediting a wallet.
+- **Provider status normalization:** Paystack reports transaction outcome in `data.status` (e.g., `success`, `failed`, `abandoned`, `pending`, `processing`, `ongoing`, `queued`, `reversed`), not top-level `status`. Map non-terminal provider states (`pending`, `processing`, `ongoing`, `queued`) to active PayMesh states, `success` to `SUCCESS` (after amount/currency verification), and `failed`/`abandoned` to `FAILED`/`EXPIRED`/`CANCELLED` according to lifecycle rules.
+- **Allowed state transitions (strictly one-way into terminal states):**
+  - `INITIALIZED` -> `PENDING`, `PROCESSING`, `CANCELLED`, `EXPIRED`
+  - `PENDING` -> `PROCESSING`, `SUCCESS`, `FAILED`, `CANCELLED`, `EXPIRED`
+  - `PROCESSING` -> `SUCCESS`, `FAILED`
+  - `SUCCESS`, `FAILED`, `CANCELLED`, `EXPIRED` -> no outgoing moves (terminal states; late or duplicate callbacks are idempotent no-ops).
+
 Open questions:
--
+- Exact mapping of Paystack `abandoned` and `ongoing` statuses to `PENDING`, `PROCESSING`, `CANCELLED`, or `EXPIRED` (`D-004`).
+- How `Payment` vs. `PaymentAttempt` states interact during failover so a failed first attempt does not prematurely mark the parent `Payment` terminal (`D-015`).
+- Timeout/poller rules for payments stuck in `PENDING` or `PROCESSING` when neither redirect nor webhook arrives.
 
 ### RQ4. Locking and isolation (90 min)
 Feeds: wallet update strategy, deadlock avoidance.
+
 Sources:
 - https://www.postgresql.org/docs/current/explicit-locking.html
 - https://www.postgresql.org/docs/current/transaction-iso.html
 - https://laravel-news.com/managing-data-races-with-pessimistic-locking-in-laravel
 - Hussein Nasser: ACID, isolation. DDIA: the transactions chapter.
+
 Done when: I can choose row lock, serializable, or optimistic and write why. I can explain how a deadlock happens and how lock ordering stops it.
+
 Answer:
--
+- **Locking & isolation choice:** Use pessimistic row locks (`SELECT ... FOR UPDATE` via `lockForUpdate()` inside `DB::transaction()`) for wallet balance mutations and payment state transitions, backed by DB constraints (such as non-negative balance checks). Row locks serialize conflicting writers directly on the target row without high retry churn under contention, unlike optimistic locking which fails/retries under hot wallet contention, and without needing full-transaction `SERIALIZABLE` retry loops for straightforward per-row balance/state updates (though `SERIALIZABLE` with retry can be evaluated where multi-row range/read-skew invariants apply). Never hold row locks across external HTTP calls.
+- **How a deadlock happens:** Two or more transactions hold locks that others need in a cycle—for example, Tx1 locks Wallet A and tries to lock Wallet B while Tx2 locks Wallet B and tries to lock Wallet A. Both wait forever until PostgreSQL's deadlock detector aborts one transaction (`40P01`).
+- **How lock ordering stops deadlocks:** Every code path that locks multiple rows acquires locks in the exact same deterministic order (such as ascending `id` order across locked rows or a fixed resource order), breaking the circular-wait condition required for a deadlock.
+
 Open questions:
--
+- Exact lock-timeout / statement-timeout settings and retry policy for transient lock contention or `40P01`/`40001` errors (`D-003`).
+- Whether any cross-row or read-then-write balance check needs `SERIALIZABLE` or a conditional `UPDATE ... WHERE` guard in addition to `FOR UPDATE` (`D-003`).
 
 ---
 ## Day 2: API, reliability, security
