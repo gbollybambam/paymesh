@@ -34,3 +34,188 @@ Consequences:
 | D-015 | `Payment` vs. `PaymentAttempt` separation & provider reference mapping | open |
 | D-016 | `PaymentProviderPort` contract & capability/status normalization | open |
 | D-017 | Outbound webhook SSRF protection & egress policy | open |
+
+
+## D-001: Idempotency storage and expiry
+
+Status: accepted
+
+Context: Mutating POST endpoints (such as payment creation, payment links, withdrawals, and key creation) can be retried after network drops, timeouts, or double-clicks.
+
+Options:
+
+ A) Store idempotency records in PostgreSQL with a 24-hour minimum retention window, atomic up-front claim (`in_progress` -> `completed`), and a stale-lease recovery guard. 
+
+B) Store idempotency keys in Redis with a 24-hour TTL without DB persistence.
+
+Decision: Option A — store idempotency records in PostgreSQL scoped by `(merchant_id, livemode, method, path, key)` with at least a 24-hour retention window before pruning, claiming atomically at request start (`in_progress`) and saving status + response body upon completion (`completed`).
+
+Why: PostgreSQL avoids split-brain crashes between a separate cache and business tables, handles concurrent in-flight requests cleanly (`409` conflict), and lets business tables outlive the 24-hour key TTL.
+
+Evidence: [verified] Stripe API v1 retains idempotency keys for at least 24 hours and treats reuse after removal as new (https://docs.stripe.com/api/idempotent_requests); [verified] atomic claim + three-state lifecycle (`absent`, `in_flight`/`in_progress`, `completed`) with lease reaping prevents duplicate execution and stuck keys (https://brandur.org/idempotency-keys; https://www.alekseialeinikov.com/en/blog/topics/architecture/idempotency-in-practice-api-retries-2026).
+
+Consequences: Requires a `idempotency_keys` table/migration, a periodic cleanup/pruning job after the 24-hour window, and stale `in_progress` lease handling; business state remains authoritative after key expiry.
+
+## D-002: Payload fingerprint method
+
+Status: accepted
+
+Context: A client may accidentally or erroneously reuse an existing Idempotency-Key with modified request parameters (for example, a different amount, currency, or recipient).
+
+Options: 
+
+A) Store a SHA-256 hex digest of a canonicalized request representation (normalized method, path, and recursively key-sorted JSON parameters) and reject mismatches with `idempotency_error`. 
+
+B) Compare raw request bytes directly without canonicalization or hashing.
+
+Decision: 
+
+Option A — compute a `SHA-256` hash over a canonicalized JSON payload (sorted object keys, normalized structure, bound with method and path) at key claim time and reject subsequent requests with a mismatched fingerprint using `idempotency_error`.
+
+Why: Canonicalization avoids false mismatches from harmless JSON key ordering or formatting differences, while a fixed-length `SHA-256` digest is compact to store/index and reliably detects changed request parameters.
+
+Evidence: [verified] Stripe idempotent requests reject reusing an idempotency key with different parameters/request data (https://docs.stripe.com/api/idempotent_requests); [verified] canonical parameter hashing with cryptographic digests detects mismatched payloads on idempotency retries (https://brandur.org/idempotency-keys; https://github.com/brandur/rocket-rides-atomic).
+
+Consequences: Requires a deterministic canonicalizer/hasher helper before claiming the idempotency key, plus tests covering identical canonical payloads, re-ordered JSON keys, and changed parameters.
+
+## D-003: Locking strategy (row lock, serializable, optimistic)
+
+Status: accepted
+
+Context: Concurrent requests or callbacks can mutate the same wallet balance or payment state simultaneously, risking lost updates, race conditions, or deadlocks in PostgreSQL.
+
+Options: 
+
+A) Pessimistic row locks (`SELECT ... FOR UPDATE` via `lockForUpdate()`) inside `DB::transaction()` with deterministic lock ordering (lowest ID first) and no external HTTP calls while holding locks, paired with DB constraints. 
+
+B) Optimistic locking via version/timestamp checks without row locks. 
+
+C) Full `SERIALIZABLE` transaction isolation with client/job retry loops on all balance/state writes.
+
+Decision: Option A — use `DB::transaction()` with `lockForUpdate()` for wallet balance mutations and payment state transitions, enforce deterministic lock ordering (lowest `id` first) across multi-row locks, enforce non-negative balance/state constraints in PostgreSQL, and never make external HTTP calls while holding a lock.
+
+Why: Row locks directly serialize conflicting mutations on hot balance/payment rows without high retry storms under contention, while deterministic ordering prevents deadlocks and releasing locks before external calls avoids holding DB locks across network latency.
+
+Evidence: [verified] PostgreSQL row-level locks (`FOR UPDATE`) block concurrent writers on the same row until transaction end and detect deadlocks when circular waits occur (https://www.postgresql.org/docs/current/explicit-locking.html; https://www.postgresql.org/docs/current/transaction-iso.html); [verified] pessimistic locking (`lockForUpdate()`) in Laravel prevents concurrent race conditions on sensitive state/balance updates (https://laravel-news.com/managing-data-races-with-pessimistic-locking-in-laravel).
+
+Consequences: Requires deterministic lock-acquisition order in services, DB check/unique constraints alongside locks, and two-phase DB/HTTP flows so external calls never occur inside a transaction.
+
+## D-004: Payment state machine and allowed moves
+
+Status: accepted
+
+Context: Payments move across asynchronous provider flows (checkout redirects, webhooks, retries, timeouts, and server-side verification) where out-of-order callbacks or spoofed redirects can corrupt state or double-credit wallets.
+
+Options: 
+
+A) Enforce an explicit seven-state machine (`INITIALIZED`, `PENDING`, `PROCESSING`, `SUCCESS`, `FAILED`, `CANCELLED`, `EXPIRED`) with strictly allowed transitions, server-side verification before `SUCCESS`, and terminal states (`SUCCESS`, `FAILED`, `CANCELLED`, `EXPIRED`) having no outgoing moves. 
+
+B) Allow webhooks or redirects to directly set `SUCCESS` or `FAILED` without checking current state or verifying transaction details server-side.
+
+Decision: Option A — use states `INITIALIZED`, `PENDING`, `PROCESSING`, `SUCCESS`, `FAILED`, `CANCELLED`, and `EXPIRED`, allowing only `INITIALIZED -> {PENDING, PROCESSING, CANCELLED, EXPIRED}`, `PENDING -> {PROCESSING, SUCCESS, FAILED, CANCELLED, EXPIRED}`, and `PROCESSING -> {SUCCESS, FAILED}`, with `SUCCESS`, `FAILED`, `CANCELLED`, and `EXPIRED` strictly terminal.
+
+Why: Treating redirects/webhooks as untrusted triggers paired with server-side verification and row-locked state guards prevents double credits, spoofed completions, and backward state corruption when events arrive late or out of order.
+
+Evidence: [verified] Paystack verify payments documentation shows transaction outcome lives in `data.status` (separate from top-level response status) and recommends verifying transactions server-side before granting value to avoid duplicate fulfillment (https://paystack.com/docs/payments/verify-payments/).
+
+Consequences: State transitions must go through a single guarded transition routine under a DB lock, any illegal transition is rejected, and late/duplicate events on terminal payments are handled as safe no-ops rather than state regressions.
+
+## D-005: Money type and currency handling
+
+Status: accepted
+
+Context: Floating-point arithmetic introduces rounding errors in balance updates, fee calculations, and provider amount comparisons across payments, wallets, and withdrawals.
+
+Options: 
+
+A) Store all monetary amounts as integers in the smallest currency unit (`BIGINT` in PostgreSQL, `int` in PHP) paired with a lowercase 3-letter ISO 4217 `currency` column, enforcing strict currency matching on all operations. 
+
+B) Store amounts as floating-point numbers (`FLOAT`/`DOUBLE`) or implicit major-unit decimals without currency pairing.
+
+Decision: Option A — represent every monetary amount as an integer in the smallest currency unit (for example, kobo for `ngn`) stored in PostgreSQL `BIGINT` columns and PHP `int` types, paired with a lowercase ISO 4217 `currency` string (`ngn` default for v1), rejecting floats and cross-currency arithmetic.
+
+Why: Integer minor units guarantee exact arithmetic with zero floating-point drift, match Stripe's and Paystack's wire formats (both accept/return minor units like kobo/cents), and prevent accidental cross-currency bugs.
+
+Evidence: [verified] Stripe API represents all monetary amounts as positive/negative integers in the smallest currency unit paired with a three-letter lowercase ISO currency code (https://docs.stripe.com/api/charges/object; https://docs.stripe.com/currencies#zero-decimal); [verified] Paystack initialize and verify endpoints pass and return `amount` as an integer in subunits/kobo alongside ISO `currency` (https://paystack.com/docs/payments/verify-payments/).
+
+Consequences: Frontend displays must divide by `10^exponent` only at the UI boundary; backend requests, database columns, provider adapters, and tests strictly enforce `int` minor units and matching `currency` codes.
+
+## D-006: Inbound webhook verification and replay window
+
+Status: accepted
+
+Context: Inbound webhooks from external payment providers arrive over the public internet and can be forged, tampered with, replayed after capture, or delivered multiple times due to provider retries.
+
+Options: 
+
+A) Verify each provider's cryptographic signature over the exact raw request body using constant-time comparison (`hash_equals`), enforce a 300-second timestamp replay window where supported (such as `Paystack-Signature` `t=...,v1=...`), deduplicate in PostgreSQL via unique `(provider, provider_event_id)`, return `200` quickly after durable receipt, and confirm payment state via server-side `verify()`. 
+
+B) Parse JSON first, skip timestamp tolerance checks, and trust the webhook payload directly to credit wallets.
+
+Decision: Option A — validate provider signatures against exact raw request bytes with `hash_equals`, enforce a 300-second (5-minute) timestamp tolerance window on timestamped headers (`Paystack-Signature`), persist inbound events with a unique `(provider, provider_event_id)` constraint before returning `200`, and trigger server-side verification before transitioning payment state or crediting wallets.
+
+Why: Re-serializing parsed JSON breaks HMAC verification, missing timestamp checks allow captured webhook replays, and durable event deduplication plus server-side verification prevents duplicate credits when providers retry or send out-of-order callbacks.
+
+Evidence: [verified] Stripe webhook signatures sign `<timestamp>.<raw_payload>` with HMAC-SHA256, require exact raw request body bytes, and enforce a default 5-minute (300s) timestamp tolerance against replay attacks (https://docs.stripe.com/webhooks); [verified] Paystack v2 `Paystack-Signature` signs `<t>.<raw_body>` with HMAC-SHA512 (`whsec_...` secret), recommends rejecting timestamps outside a 300-second window, and deprecates the timestamp-less `X-Paystack-Signature` header (https://paystack.com/docs/v2/developer-tools/integration/webhooks).
+
+Consequences: Each `PaymentProvider` adapter must expose a `verifyWebhook(Request $request)` method reading raw `php://input` bytes; invalid signatures or expired timestamps return `401`/`403` without side effects, while duplicate verified events return `200` as idempotent no-ops.
+
+## D-007: Outbound webhook signing, retry, and backoff
+
+Status: accepted
+
+Context: Merchants rely on PayMesh webhooks to fulfill orders after payments or withdrawals settle, but merchant endpoints can fail transiently, time out, or receive duplicate deliveries during retries.
+
+Options: 
+
+A) Deliver at-least-once from a durable outbox, sign `<t>.<raw_body>` with HMAC-SHA256 in `PayMesh-Signature: t=<unix>,v1=<hmac>` (supporting dual secrets during rotation), require a `2xx` within 10s, and retry retryable failures (`5xx`, `429`, `408`, timeouts) with exponential backoff + jitter while preserving the original `evt_` ID. 
+
+B) Fire-and-forget HTTP POSTs directly from request handlers with no signing, retries, or delivery tracking.
+
+Decision: Option A — sign outbound payloads with `PayMesh-Signature: t=<unix>,v1=<hmac>` (HMAC-SHA256 over `<t>.<raw_body>` using a `whsec_...` secret, emitting multiple `v1` signatures during secret rotation), enforce a 10-second response timeout, require any `2xx` for success, and retry `5xx`/`429`/`408`/network failures using exponential backoff with jitter (e.g., 1m, 5m, 15m, 1h, 3h, 6h, 12h, 24h) while keeping the same `evt_` event ID across attempts.
+
+Why: Timestamped raw-body signatures prevent spoofing and replay attacks, dual `v1` headers allow zero-downtime secret rotation, and bounded exponential backoff with stable `evt_` IDs guarantees reliable delivery without overwhelming struggling merchant servers.
+
+Evidence: [verified] Stripe signs outbound webhooks via `Stripe-Signature: t=<unix>,v1=<hmac>` over `<t>.<raw_payload>`, emits multiple `v1` values during secret rotation, requires a quick `2xx` response, and retries failed deliveries with exponential backoff while keeping the same event ID (`evt_`) for receiver idempotency (https://docs.stripe.com/webhooks; https://docs.stripe.com/events/manage-webhook-endpoints).
+
+Consequences: Requires encrypted storage for merchant webhook secrets (current + previous during rotation), an outbound delivery worker respecting SSRF guards (`D-017`), attempt logging, and automatic endpoint disabling/alerting after exhausting max retries.
+
+## D-008: Outbox table shape
+
+Status: accepted
+
+Context: Publishing merchant webhook events directly to a queue or HTTP endpoint after committing a payment or wallet change creates a dual-write failure window where a crash or broker outage drops events permanently.
+
+Options: 
+
+A) Persist immutable `outbox_events` rows inside the same PostgreSQL transaction as the payment/wallet mutation, storing Stripe-shaped event metadata (`id` as `evt_`, `merchant_id`, `livemode`, `event_type`, `aggregate_type`, `aggregate_id`, JSONB `payload`), delivery state (`status`, `attempts`, `next_attempt_at`, `locked_until`, `last_error`), and timestamps, dispatched via `FOR UPDATE SKIP LOCKED`. 
+
+B) Push webhook jobs directly to Redis after `DB::commit()` with no durable database outbox table.
+
+Decision: Option A — create a PostgreSQL `outbox_events` table written inside the same `DB::transaction()` as state/balance mutations, storing `evt_` event ID, `merchant_id`, `livemode`, `event_type`, `aggregate_type`, `aggregate_id`, immutable JSONB `payload` (`id`, `object`, `type`, `created`, `livemode`, `data.object`), `status` (`pending`, `processing`, `delivered`, `failed`), `attempts`, `next_attempt_at`, `locked_until`, `last_error`, `created_at`, and `delivered_at`, polled with `FOR UPDATE SKIP LOCKED`.
+
+Why: Writing the outbox row in the same database transaction guarantees atomic durability (no lost events on crash or Redis failure), storing the immutable `evt_` payload preserves exact retry semantics, and `FOR UPDATE SKIP LOCKED` enables safe concurrent worker polling without lock contention.
+
+Evidence: [verified] Transactional outbox writes event records in the same database transaction as business state changes to eliminate dual-write data loss (https://microservices.io/patterns/data/transactional-outbox.html; https://brandur.org/idempotency-keys); [verified] PostgreSQL `SELECT ... FOR UPDATE SKIP LOCKED` allows concurrent workers to claim distinct pending queue/outbox rows without blocking each other (https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE).
+
+Consequences: Requires an `outbox_events` migration with composite index `(status, next_attempt_at)`, a periodic dispatcher/worker command, and separation between immutable `evt_` payloads and outbound delivery attempts (`D-007`).
+
+## D-015: `Payment` vs. `PaymentAttempt` separation & provider reference mapping
+
+Status: accepted
+
+Context: A single merchant payment may involve multiple execution attempts across providers (due to smart routing, retries, or failover), and each provider assigns its own transaction reference and status lifecycle.
+
+Options: 
+
+A) Model `payments` (merchant intent, total amount, currency, canonical state, customer/metadata) separately from `payment_attempts` (one row per provider call with `provider`, `attempt_number`, `provider_reference`, `provider_transaction_id`, attempt status, failure code/reason, and raw response metadata), enforcing at most one active attempt per payment. 
+
+B) Store a single `provider` and `provider_reference` column directly on the `payments` table and overwrite it on retries or failover.
+
+Decision: Option A — separate `payments` (merchant-facing `pay_` intent and canonical state) from `payment_attempts` (provider-specific execution records with unique `(provider, provider_reference)` and a PostgreSQL partial unique index allowing at most one active attempt per `payment_id`).
+
+Why: Overwriting provider references on `payments` destroys audit history, breaks late webhook attribution for earlier attempts, and forces illegal state regressions (`FAILED -> PROCESSING`) during failover; separating attempts mirrors Stripe's PaymentIntent-vs-Charge model and guarantees unambiguous webhook/verify routing.
+
+Evidence: [verified] Stripe separates the overarching `PaymentIntent` lifecycle from individual underlying `Charge` execution attempts so retries and payment failures preserve attempt history without resetting the parent intent (https://docs.stripe.com/payments/payment-intents; https://docs.stripe.com/api/payment_intents/object); [verified] PostgreSQL partial unique indexes (`CREATE UNIQUE INDEX ... WHERE status IN (...)`) enforce single-active-child invariants at the database level (https://www.postgresql.org/docs/current/indexes-partial.html).
+
+==Consequences: Inbound webhooks and `verify()` calls resolve the `PaymentAttempt` first via `(provider, provider_reference)` and then transition both the attempt and parent `Payment` under a row lock; smart routing (`D-010`) cannot spawn a second attempt while an active or succeeded attempt exists.
