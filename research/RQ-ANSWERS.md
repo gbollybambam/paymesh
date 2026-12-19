@@ -87,7 +87,7 @@ Answer:
 - **Locking & isolation choice:** Use pessimistic row locks (`SELECT ... FOR UPDATE` via `lockForUpdate()` inside `DB::transaction()`) for wallet balance mutations and payment state transitions, backed by DB constraints (such as non-negative balance checks). Row locks serialize conflicting writers directly on the target row without high retry churn under contention, unlike optimistic locking which fails/retries under hot wallet contention, and without needing full-transaction `SERIALIZABLE` retry loops for straightforward per-row balance/state updates (though `SERIALIZABLE` with retry can be evaluated where multi-row range/read-skew invariants apply). Never hold row locks across external HTTP calls.
 - **How a deadlock happens:** Two or more transactions hold locks that others need in a cycle—for example, Tx1 locks Wallet A and tries to lock Wallet B while Tx2 locks Wallet B and tries to lock Wallet A. Both wait forever until PostgreSQL's deadlock detector aborts one transaction (`40P01`).
 - **How lock ordering stops deadlocks:** Every code path that locks multiple rows acquires locks in the exact same deterministic order (such as ascending `id` order across locked rows or a fixed resource order), breaking the circular-wait condition required for a deadlock.
-
+===
 Open questions:
 - Exact lock-timeout / statement-timeout settings and retry policy for transient lock contention or `40P01`/`40001` errors (`D-003`).
 - Whether any cross-row or read-then-write balance check needs `SERIALIZABLE` or a conditional `UPDATE ... WHERE` guard in addition to `FOR UPDATE` (`D-003`).
