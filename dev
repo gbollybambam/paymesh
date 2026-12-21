@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+cd "$root_dir"
+
+if [[ "${1:-}" != "up" || "$#" -ne 1 ]]; then
+    printf 'Usage: ./dev up\n' >&2
+    exit 2
+fi
+
+if [[ ! -f backend/.env ]]; then
+    cp backend/.env.example backend/.env
+fi
+
+docker compose build app
+
+if ! grep -Eq '^DB_PASSWORD=.+$' backend/.env; then
+    db_password="$(docker compose run --rm --no-deps -T app php -r 'echo bin2hex(random_bytes(32));')"
+    sed -i "s/^DB_PASSWORD=.*/DB_PASSWORD=${db_password}/" backend/.env
+fi
+
+if ! grep -Eq '^APP_KEY=base64:.+' backend/.env; then
+    docker compose run --rm --no-deps app php artisan key:generate --force
+fi
+
+export POSTGRES_PASSWORD="$(sed -n 's/^DB_PASSWORD=//p' backend/.env)"
+docker compose up --detach --wait

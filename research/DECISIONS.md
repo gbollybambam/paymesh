@@ -27,12 +27,12 @@ Consequences:
 | D-008 | Outbox table shape | accepted |
 | D-009 | Routing health signals and circuit breaker rules | accepted |
 | D-010 | Failover safety (no double charge) | accepted |
-| D-011 | Fraud-link contract and fail open or closed | open |
+| D-011 | Fraud-link contract and fail open or closed | proposed |
 | D-012 | ID prefixes, error shape, pagination, versioning | accepted |
 | D-013 | API key format, test and live separation | accepted |
 | D-014 | Shape of `LedgerPort` and `ReconciliationPort` (empty) | open |
 | D-015 | `Payment` vs. `PaymentAttempt` separation & provider reference mapping | accepted |
-| D-016 | `PaymentProviderPort` contract & capability/status normalization | open |
+| D-016 | `PaymentProviderPort` contract & capability/status normalization | accepted |
 | D-017 | Outbound webhook SSRF protection & egress policy | open |
 
 
@@ -202,7 +202,7 @@ Consequences: Requires an `outbox_events` migration with composite index `(statu
 
 ## D-009: Routing health signals and circuit breaker rules
 
-Status: proposed
+Status: accepted
 
 Context: PayMesh routes payments across Paystack and Flutterwave, and a degraded provider can cause cascading timeouts, worker exhaustion, or slow checkouts if traffic keeps hitting it.
 
@@ -222,7 +222,7 @@ Consequences: Requires a shared breaker-state store (Redis/DB) with atomic updat
 
 ## D-010: Failover safety (no double charge)
 
-Status: proposed
+Status: accepted
 
 Context: When Paystack times out on an in-flight charge, the outcome is ambiguous—the customer may already have been debited before the HTTP client gave up.
 
@@ -321,7 +321,7 @@ Evidence: [verified] Stripe separates the overarching `PaymentIntent` lifecycle 
 Consequences: Inbound webhooks and `verify()` calls resolve the `PaymentAttempt` first via `(provider, provider_reference)` and then transition both the attempt and parent `Payment` under a row lock; smart routing (`D-010`) cannot spawn a second attempt while an active or succeeded attempt exists, and failover is blocked while an attempt remains `PROCESSING` awaiting `verify()` or webhook reconciliation.
 
 
-## D-016: `PaymentProviderPort` contract & capability/status normalization
+## D-016: `PaymentProvider` contract & capability/status normalization
 
 Status: accepted
 
@@ -329,14 +329,33 @@ Context: PayMesh integrates both Paystack and Flutterwave, which differ in API p
 
 Options: 
 
-A) Define a single `PaymentProviderPort` interface (`initialize`, `verify`, `parseWebhook`, `payout`) returning a normalized `ProviderResult` DTO with canonical `D-004` states, failure class (`retryable`, `decline`, `ambiguous`, `terminal`), integer minor-unit amount, currency, and provider reference—isolating all raw provider quirks inside adapters. 
+A) Define a single `PaymentProvider` interface (`initialize`, `verify`, `parseWebhook`, `payout`) returning a normalized `ProviderResult` DTO with canonical `D-004` states, failure class (`retryable`, `decline`, `ambiguous`, `terminal`), integer minor-unit amount, currency, and provider reference—isolating all raw provider quirks inside adapters. 
 
 B) Let controllers and services branch on provider-specific status strings, headers, and response shapes directly.
 
-Decision: Option A — enforce `PaymentProviderPort` as the sole boundary for Paystack and Flutterwave adapters, normalizing statuses to `D-004` (`INITIALIZED`, `PROCESSING`, `SUCCESS`, `FAILED`, `EXPIRED`/`CANCELLED`) case-insensitively and always requiring server-side `verify()` confirmation of `amount`, `currency`, and reference before transitioning to `SUCCESS`.
+Decision: Option A — enforce `PaymentProvider` as the sole boundary for Paystack and Flutterwave adapters, normalizing statuses to `D-004` (`INITIALIZED`, `PROCESSING`, `SUCCESS`, `FAILED`, `EXPIRED`/`CANCELLED`) case-insensitively and always requiring server-side `verify()` confirmation of `amount`, `currency`, and reference before transitioning to `SUCCESS`.
 
 Why: Core payment orchestration, routing (`D-009`/`D-010`), and reconciliation remain decoupled from provider API versions and status drift, while preventing bugs such as mistaking Paystack's top-level HTTP `status` for `data.status` or mixing Flutterwave v3/v4 webhook verification schemes.
 
 Evidence: [verified] Paystack verify returns transaction state in `data.status` (distinct from top-level `status`) and signs webhooks via `Paystack-Signature` HMAC-SHA512 with a 300s window (https://paystack.com/docs/payments/verify-payments/; https://paystack.com/docs/payments/webhooks/); [verified] Flutterwave requires server-side verification after webhooks and uses `flutterwave-signature` (base64 HMAC-SHA256 on v4) or `verif-hash` (v3) (https://developer.flutterwave.com/v4/docs/webhooks; https://hookdeck.com/webhooks/platforms/guide-to-flutterwave-webhooks-features-and-best-practices).
 
 Consequences: Each adapter must implement `verifyWebhookSignature` over exact raw bytes, map statuses strictly to `D-004` without regressing terminal `SUCCESS` on post-settlement reversals, and pass contract tests covering both Paystack and Flutterwave (pinning the active Flutterwave API version before implementation).
+
+
+## D-014: Shape of `LedgerPort` and `ReconciliationPort`
+Status: open
+Context:
+Options: A) ... B) ...
+Decision:
+Why:
+Evidence:
+Consequences:
+
+## D-017: Outbound webhook SSRF protection & egress policy
+Status: open
+Context:
+Options: A) ... B) ...
+Decision:
+Why:
+Evidence:
+Consequences:
