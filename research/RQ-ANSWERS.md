@@ -196,23 +196,91 @@ Open questions:
 ## Day 3: providers, fraud link, decisions
 
 ### RQ10. Provider facts (90 min)
-Feeds: provider port, status mapping.
+
+Feeds: provider port (`D-016`), status mapping (`D-004`).
+
 Sources:
-- Paystack pages from RQ2 and RQ3
-- Cray: https://pypi.org/project/crayfi/ (SDK page), my Cray dashboard docs, my old adapter. I did not find public Cray docs. Confirm in the dashboard.
+- Paystack:
+  - Verify Payments & Statuses: https://paystack.com/docs/payments/verify-payments/
+  - Webhooks (`Paystack-Signature` v2 HMAC-SHA512, 300s replay window): https://paystack.com/docs/payments/webhooks/
+- Flutterwave (active second rail — replacing Cray):
+  - Definitions (`tx_ref`, Bearer auth, Checkout): https://developer.flutterwave.com/docs/definitions
+  - Webhooks (`200 OK`, 60s timeout, 3 retries @ 30m, always re-verify): https://developer.flutterwave.com/docs/webhooks
+  - Payouts / Transfers (`NEW`, `PENDING`, `SUCCESSFUL`, `FAILED`): https://developer.flutterwave.com/docs/payout-outflow/introduction
+
 Done when: I have a table for each provider: initialize, verify, webhook, payout, status names, and my mapping to my own states.
+
+#### Paystack (`paystack` adapter)
+
+| Capability | Provider fact | Notes / normalization |
+|---|---|---|
+| **Initialize** | Server-side initialize with `Authorization: Bearer <secret>`; amount in smallest currency unit (`kobo` for `ngn`). | Create `PaymentAttempt` (`INITIALIZED` → `PENDING`) with our unique `provider_reference`. |
+| **Verify** | `GET https://api.paystack.co/transaction/verify/:reference` (`Authorization: Bearer YOUR_SECRET_KEY`). **Critical:** top-level `status` only means the HTTP/API call succeeded; the real outcome is `data.status`. | Always check `data.status`, `data.amount`, and `data.currency` before granting value. |
+| **Webhook** | Header `Paystack-Signature` (`t=<unix>,v1=<kid>:<sig>`); HMAC-SHA512 over `<t>.<raw_body>` with `whsec_...` secret; reject `t` outside **±300s**; constant-time compare; return `200 OK` quickly and verify asynchronously. Legacy `x-paystack-signature` is deprecated during migration. | Also publishes static webhook source IPs (`52.31.139.75`, `52.49.173.169`, `52.214.14.220`) — optional defense-in-depth, not a replacement for HMAC. Paystack primarily sends webhooks for successful charges (`charge.success`), not all failures. |
+| **Payout** | Transfers API (`transfer.success` / `transfer.reversed` webhooks). | Track payouts separately from charges; never conflate `transfer.reversed` with a charge reversal. |
+| **Status names** | `abandoned`, `failed`, `ongoing`, `pending`, `processing`, `queued`, `reversed`, `success`. | `success` is the only status meaning money moved; `reversed` is post-settlement (refund/chargeback). |
+
+**Paystack → PayMesh state mapping (`D-004`):**
+
+| Paystack `data.status` | PayMesh state | Why |
+|---|---|---|
+| `ongoing`, `pending`, `processing`, `queued` | `PROCESSING` | Still in flight (OTP, bank transfer, direct debit, or bulk queue); do **not** grant value or fail over. |
+| `success` | `SUCCESS` | Terminal; only transition after `verify()` confirms `amount` + `currency` + `reference`. |
+| `failed` | `FAILED` | Terminal for this `PaymentAttempt`; inspect `gateway_response` (do not reroute issuer declines). |
+| `abandoned` | `EXPIRED` (or `CANCELLED`) | Customer never completed checkout (typically ~24h session expiry). |
+| `reversed` | Keep `Payment` as `SUCCESS`; emit reversal/refund event | Post-settlement reversal does not regress terminal `SUCCESS` (`D-004`). |
+
+---
+
+#### Flutterwave (`flutterwave` adapter)
+
+| Capability | Provider fact | Notes / normalization |
+|---|---|---|
+| **Initialize** | Server-side Checkout / Payment link creation with `Authorization: Bearer <secret>`; pass our unique `tx_ref`. | Store `tx_ref` as `provider_reference` on `PaymentAttempt`. |
+| **Verify** | Server-side transaction verification endpoint (confirm `status`, `amount`, `currency`, and `tx_ref` match expected values). | Flutterwave docs explicitly require re-querying verify API before giving value after a webhook. |
+| **Webhook** | JSON `POST` with `event` and `data` (`id`, `status`, etc.); must return `200 OK` within **60s** (`3xx` treated as failure); retries **3 times at 30-minute intervals** if enabled. **Do not rely on IP whitelisting** — Flutterwave IPs are dynamic. | Verify signature header on raw body before processing, deduplicate by `(provider, provider_event_id)`, and re-verify via API before granting value. |
+| **Payout** | `POST` create transfer (`amount`, `currency`, `account_bank`, `account_number`, optional `callback_url`); IP whitelisting required for server-side transfer calls; get-transfer endpoint + resend failed transfer webhook supported. | Transfer statuses: `NEW`, `PENDING`, `SUCCESSFUL`, `FAILED` (`complete_message` explains reason). |
+| **Status names** | Payouts: `NEW`, `PENDING`, `SUCCESSFUL`, `FAILED`. Charges: verified via `data.status` (`successful`, `failed`, `pending`, etc. — confirm exact casing per v3/v4 in adapter tests). | Normalize case-insensitively at the adapter boundary (`D-016`). |
+
+**Flutterwave → PayMesh state mapping (`D-004`):**
+
+| Flutterwave status | PayMesh state | Why |
+|---|---|---|
+| `NEW` (transfer) | `INITIALIZED` | Created, not yet submitted/settled. |
+| `PENDING` / `pending` | `PROCESSING` | Currently being processed; fence against failover. |
+| `SUCCESSFUL` / `successful` | `SUCCESS` | Terminal; only transition after `verify()` confirms `amount` + `currency` + `tx_ref`. |
+| `FAILED` / `failed` | `FAILED` | Terminal for this `PaymentAttempt`; record `complete_message` as failure reason. |
+
+---
+
 Answer:
--
+- **Normalized adapter boundary (`D-016`):** Both Paystack and Flutterwave expose `initialize`, `verify`, `parseWebhook`, and `payout` behind `PaymentProviderPort`, returning a canonical `ProviderResult` DTO so PayMesh core logic never inspects raw provider status strings or top-level `status` booleans.
+- **Verify-before-value rule holds for both:** Paystack (`data.status`) and Flutterwave (`tx_ref` + `amount` + `currency`) both require server-side verification before transitioning to `SUCCESS`.
+- **Security difference:** Paystack uses static webhook IPs + timestamped `Paystack-Signature` (`HMAC-SHA512`, `±300s`); Flutterwave uses dynamic IPs so signature verification is mandatory and IP allowlisting must not be used for inbound webhooks (whereas IP whitelisting *is* required for outbound Flutterwave Transfer API calls).
+- **Cray replaced:** Active rails are strictly **Paystack** and **Flutterwave**.
+
 Open questions:
--
+- Exact Flutterwave API version (`v3` vs. `v4`) and webhook signature header name (`verif-hash` vs. `flutterwave-signature`) to pin in the `flutterwave` adapter.
+- Exact Paystack payout status names (`pending`, `success`, `failed`, `reversed`, `otp`) to verify against the Paystack Transfers docs before implementing `payout()`.
+- Whether Paystack `abandoned` maps strictly to `EXPIRED` in `D-004` (reserve `CANCELLED` for explicit merchant/user cancellation).
 
 ### RQ11. Fraud-link contract (90 min)
+
 Feeds: event shape, response shape, gateway rules.
+
 Sources:
 - https://docs.stripe.com/radar/risk-evaluation
-- My Mule Detector research
+- My Mule Detector research (`money-mule-detector`, in progress — thresholds/features TBD pending `W2-T5` / `v0.2.0`)
+
 Done when: I have defined what PayMesh sends, what comes back (level, score, reasons), and what the gateway does for allow, review, and block. I have decided what happens if the detector is down (fail open or closed) and the timeout.
+
 Answer:
--
+- **Request shape `[opinion]`:** Send `schema_version`, `request_id` (`X-Request-Id`), `payment_id` (`pay_`), `merchant_id` (`mer_`), `livemode`, `amount_minor`, `currency`, `channel`, hashed device/IP/counterparty identifiers, and optional rolling graph features before creating a `PaymentAttempt`.
+- **Response shape `[verified]` / `[opinion]`:** `decision` (`allow` | `step_up` | `hold`), `risk_level` (`normal` | `elevated` | `highest` | `unknown`, aligned with Stripe Radar's outcome/risk-level framing), `score` (0–99 or null), `reason_codes[]` (e.g., `shared_device`, `new_account_burst`, `fast_pass_through`), and `model_version`.
+- **Gateway rules `[opinion]`:** `allow` → proceed to routing; `step_up` → require extra verification/challenge before settlement; `hold` → block execution/payout, log audit trail, and never trigger cross-rail failover.
+- **Timeout & outage policy `[opinion]`:** Enforce a strict timeout budget (target 250–500 ms on synchronous payment creation); **fail-closed** (`hold`/`step_up`) by default on withdrawals and high-risk `livemode` flows, with configurable fail-open (`risk_level: "unknown"`) only for explicitly approved low-risk/test paths.
+
 Open questions:
--
+- Finalize exact `score` cutoffs and `reason_codes` taxonomy once `money-mule-detector` completes `W2-T5` / `v0.2.0`.
+- Whether fraud evaluation runs strictly inline on `POST /v1/payments` or also shadows/re-scores on `POST /v1/withdrawals`.
+- Exact per-merchant/per-`livemode` override flags for fail-open vs. fail-closed.
