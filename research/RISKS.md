@@ -1,21 +1,18 @@
 # Risks
 
 For each risk: how it fails, how I prevent it, and the test that proves it.
-Tags: `[verified]` (add source), `[unverified]`, `[opinion]`.
-
-Seeds to check (not conclusions):
-- Double credit from a replayed or duplicate webhook
-- Lost update when two requests change one wallet
-- Forged or replayed webhook
-- SSRF through a merchant callback URL
-- API key or webhook secret leaked in logs or responses
-- Provider outage or timeout
-- Failover that charges a customer twice
-- Fraud detector down or slow
-- Invalid state moves (for example FAILED to SUCCESS)
-- Ambiguous timeout leaving a payment stuck in PROCESSING
-- Test vs. live mode bleed
+Tags: `[verified]` (https://docs.stripe.com/webhooks, https://docs.stripe.com/api/idempotent_requests, https://www.postgresql.org/docs/current/explicit-locking.html, https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html, https://www.martinfowler.com/bliki/CircuitBreaker.html), `[opinion]` (PayMesh architecture & v1 policy choices).
 
 | Risk | How it fails | Prevention | Proving test |
 |---|---|---|---|
-| | | | |
+| Double credit from a replayed or duplicate webhook | Provider retries or replays a `charge.success` event and credits the wallet twice `[verified]`. | Deduplicate on unique `(provider, provider_event_id)` in PostgreSQL and transition payment/wallet under a row lock `[verified]`. | Replay the same signed webhook twice concurrently; assert balance increases once and second call returns `200` no-op. |
+| Lost update when two requests change one wallet | Concurrent debit/credit transactions read stale balances and overwrite each other `[verified]`. | Execute wallet mutations in `DB::transaction()` with `lockForUpdate()`, deterministic lock order, and DB constraints `[verified]`. | Run parallel debit/credit requests against one wallet; assert final balance equals exact expected sum. |
+| Forged or replayed webhook | Attacker sends spoofed JSON or reuses a captured payload past the tolerance window `[verified]`. | Verify HMAC over raw request bytes with `hash_equals()` and reject timestamps outside 300s `[verified]`. | Send bad signature, mutated body, and stale `t` timestamp; assert `401`/`403` and zero state changes. |
+| SSRF through a merchant callback URL | Merchant registers internal/metadata IP, rebinding DNS, or `30x` redirect to probe internal services `[verified]`. | Enforce `https://` in live, block private/loopback/link-local IPv4/IPv6, pin resolved IP/SNI, disable redirects `[verified]`. | Attempt delivery to `127.0.0.1`, `169.254.169.254`, and `302` redirect targets; assert blocked before socket connect. |
+| API key or webhook secret leaked in logs or responses | Raw `sk_`/`rk_` keys or `whsec_` secrets appear in exceptions, request logs, or API JSON `[opinion]`. | One-time reveal, store hashes + prefix/last-4 only, redact sensitive headers/fields, run secret scans `[opinion]`. | Trigger auth/validation errors and inspect captured logs/responses; assert no raw secret or hash prefix leaks. |
+| Provider outage or timeout | Paystack or Flutterwave hangs or returns `5xx`, exhausting workers and stalling checkouts `[verified]`. | Scope per-`(provider, operation, livemode)` circuit breakers (`CLOSED`/`OPEN`/`HALF-OPEN`) with tight HTTP timeouts `[verified]`. | Simulate `5xx`/timeouts past threshold; assert breaker opens, fast-fails without outbound call, then probes in `HALF-OPEN`. |
+| Failover that charges a customer twice | Retrying a timed-out Paystack charge directly on Flutterwave creates a second debit `[opinion]`. | Never blind-failover in-flight timeouts; only route new attempts when breaker is `OPEN` pre-call or prior attempt failed `[opinion]`. | Force Paystack timeout on `PaymentAttempt #1`; assert no Flutterwave charge is dispatched until reconciliation resolves. |
+| Fraud detector down or slow | External risk check times out or errors, blocking checkout or letting mule traffic through `[opinion]`. | Define explicit `D-011` fail-open/fail-closed contract per `livemode` with bounded timeout and reason codes `[opinion]`. | Mock fraud service timeout/500; assert decision matches policy (`hold`/`step_up` or `allow`) within SLA budget. |
+| Invalid state moves (`FAILED` to `SUCCESS`) | Out-of-order webhook or spoofed callback regresses a terminal payment into `SUCCESS` `[opinion]`. | Enforce guarded state machine transitions under DB lock with terminal states (`SUCCESS`, `FAILED`, `CANCELLED`, `EXPIRED`) `[opinion]`. | Attempt `FAILED -> SUCCESS` and `SUCCESS -> FAILED` transitions; assert rejection and unchanged row + no duplicate event. |
+| Ambiguous timeout leaving `PROCESSING` stuck | Worker dies mid-HTTP call; `PaymentAttempt` stays `PROCESSING` forever with no merchant update `[opinion]`. | Lease `locked_until` + `next_attempt_at` recovery jobs, `verify()` polling, and `FOR UPDATE SKIP LOCKED` claims `[verified]`. | Leave an attempt in `PROCESSING` past lease expiry; run reconciler and assert status resolves and emits `evt_`. |
+| Test vs. live mode bleed | Sandbox key mutates live balances or live webhook hits test records `[opinion]`. | Separate `sk_test_`/`sk_live_` and `rk_test_`/`rk_live_`, scope keys/queries/providers by `livemode` boolean `[opinion]`. | Call live endpoint with `sk_test_` key and cross-mode IDs; assert `401`/`403`/`404` and zero cross-mode writes. |
