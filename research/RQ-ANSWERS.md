@@ -97,55 +97,100 @@ Open questions:
 
 ### RQ5. Stripe API conventions (90 min)
 Feeds: `.github/instructions/api.instructions.md` (final version).
+
 Sources:
 - https://docs.stripe.com/api
 - https://docs.stripe.com/api/errors
 - https://docs.stripe.com/keys-best-practices
+
 Done when: IDs, errors, pagination, versioning, and test and live keys are final.
 Answer:
--
+- **IDs & object envelope:** Use prefixed identifiers (`pay_`, `plk_`, `wd_`, `key_`, `mer_`, `evt_`, `req_`) with `snake_case` JSON keys; every resource carries `id`, `object`, `created` (Unix timestamp), and `livemode` (`true`/`false`), and every response returns `X-Request-Id`.
+- **Errors:** Single envelope `{ "error": { "type", "code", "message", "param" } }` with canonical types (`invalid_request_error`, `authentication_error`, `permission_error`, `idempotency_error`, `rate_limit_error`, `api_error`), accurate HTTP codes (`400`/`401`/`403`/`404`/`409`/`422`/`429`/`5xx`), and zero secret/stack-trace leakage.
+- **Pagination:** Keyset cursor pagination (`limit` default 20/max 100, `starting_after`, `ending_before`) with deterministic ordering (`created_at DESC, id DESC`) and `{ "object": "list", "data": [], "has_more": false }`.
+- **Versioning:** Base path `/v1` with additive-only changes inside the version; breaking changes require a new versioned path and deprecation window.
+- **Test & live API keys:** Hard environment separation (test keys never touch live data or live providers), least-privilege scopes/permissions, one-time plaintext reveal, cryptographic hash storage at rest (plus non-secret prefix/last-4), and overlap rotation with instant revocation on compromise.
+
 Open questions:
--
+
+- Exact key prefix convention (`sk_live_` / `sk_test_` vs. `key_live_` / `key_test_`) and restricted/read-only key scopes (`D-013`).
+- Whether `422` validation errors use `invalid_request_error` with field-level `param` mapping in Laravel Form Requests (`D-012`).
+- Rate-limit response headers (`Retry-After`, quota headers) for `rate_limit_error`.
+
 
 ### RQ6. Queues and outbox (60 min)
+
 Feeds: outbox table, outbound webhook retry and backoff.
+
 Sources:
 - https://microservices.io/patterns/data/transactional-outbox
 - https://github.com/brandur/rocket-rides-atomic (see the staged jobs and completer)
 - Laravel docs: Queues. Hussein Nasser: message queue and pub/sub.
 Done when: I can sketch the outbox table and the retry and backoff for webhooks.
+
 Answer:
--
+- **Transactional outbox over bare Redis dispatch:** Insert an immutable `outbox_events` row (`evt_...`, `merchant_id`, `livemode`, `event_type`, JSONB `payload`, `status`, `attempts`, `next_attempt_at`, `locked_until`, `last_error`) inside the same PostgreSQL transaction as the balance/payment update. A dispatcher claims due rows with `FOR UPDATE SKIP LOCKED` and dispatches Laravel `ShouldQueue` jobs, eliminating dual-write loss if Redis or a worker crashes after commit.
+- **Queue execution & fairness (Laravel):** Use Redis queues with `WithoutOverlapping` (keyed by `event_id` / delivery target) and `RateLimitedWithRedis` (per-merchant) so one unresponsive merchant endpoint cannot starve global delivery, plus `ThrottlesExceptions` for upstream instability.
+- **Retry & backoff rules:** Keep the same `evt_` ID on every retry for receiver deduplication. Enforce a 10s request timeout; treat `2xx` as success, retry `408`/`429`/`5xx`/network timeouts with exponential backoff + jitter (e.g., 1m -> 5m -> 15m -> 1h -> 3h -> 6h -> 12h -> 24h), and move permanent `4xx` failures (`400`, `401`, `403`, `404`, `410`) to a dead/failed state instead of looping.
+
 Open questions:
--
+- Exact `locked_until` lease duration and reaper cadence for workers that `SIGKILL` mid-HTTP request (`D-008`).
+- Whether outbound delivery attempts live in a separate `webhook_delivery_attempts` table for audit/dashboard history (`D-007`).
+- Auto-disable threshold for merchant endpoints after consecutive dead deliveries.
 
 ### RQ7. Routing and circuit breaker (60 min)
+
 Feeds: health signals, failover rules.
+
 Sources:
 - https://www.martinfowler.com/bliki/CircuitBreaker.html
-Done when: I have chosen health signals and the three states. I can answer: if Paystack times out, can I retry on Cray without charging twice?
+
+Done when: I have chosen health signals and the three states. I can answer: if Paystack times out, can I retry on Flutterwave without charging twice?
+
 Answer:
--
+- **No direct failover retry on timeout:** A timeout is an ambiguous outcome, not a confirmed failure. Never retry the same charge onto Flutterwave while Paystack is unknown—keep the `PaymentAttempt` in `PROCESSING`/verifying, reconcile via status check + webhooks, and only route a new attempt to Flutterwave if the breaker is already `OPEN` before submission or Paystack explicitly confirms no charge occurred. Never fail over on issuer declines.
+- **Health signals (per provider + operation + livemode):** Key breakers separately (e.g., `paystack:charge:live`, `flutterwave:charge:live`). Trip on transport timeouts, `5xx`, sustained `429`s, and tail-latency breaches over a minimum sample window; exclude `4xx` client/validation errors and card declines.
+- **Three states:** `CLOSED` (normal tracking) -> `OPEN` (fast-fail + skip provider on threshold breach) -> `HALF-OPEN` (bounded probe concurrency; successes close with gradual ramp, any fault re-opens).
+
 Open questions:
--
+- Exact Redis vs. DB-backed breaker state sync across multiple PHP-FPM/worker nodes during `HALF-OPEN` probing.
+- Whether `payment_attempts` enforces a partial unique index on active `PROCESSING` attempts per `payment_id`.
+- Per-merchant routing overrides (pinning a merchant to Paystack or Flutterwave for compliance/settlement).
 
 ### RQ8. Security (60 min)
+
 Feeds: `RISKS.md`, callback URL rules.
+
 Sources:
 - https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html
 - https://docs.stripe.com/keys-best-practices
 Done when: `RISKS.md` has a 5 to 8 line threat list and I have callback URL rules (think about redirects and DNS).
+
 Answer:
--
+- **Callback URL & SSRF rules:** Enforce `https://` in live mode; block private/loopback/link-local/metadata IPv4 & IPv6 ranges (including IPv4-mapped addresses); resolve DNS once, validate every returned IP, and pin the outbound connection/TLS SNI to that IP to defeat DNS rebinding; disable automatic `30x` redirects; cap timeouts and response sizes.
+- **API key hygiene (`D-013` alignment):** Keep test/live isolated, reveal once, store only hashes + lookup prefix/last-4, enforce least-privilege scopes and optional per-key IP allowlists (behind trusted proxy config), support grace-period rotation, revoke immediately on compromise, and block secrets with pre-commit scans and log redaction.
+- **Threat baseline:** Captured in the 7-item `RISKS.md` list covering SSRF/rebinding, redirects, key compromise, webhook replay, double-charge races, log/error leakage, and supply-chain risk.
+
 Open questions:
--
+- Exact PHP/Laravel HTTP client pinning mechanism (e.g., Guzzle/cURL `CURLOPT_RESOLVE` + IP-validation hook) and whether dual-stack IPv6 egress is available in deployment.
+- Whether `D-017` should also explicitly ban merchant-supplied callback URLs on checkout/payment-link creation or restrict them to pre-registered endpoint IDs.
+- Minimum IP allowlist audit retention and alerting rules for repeated `403` IP-mismatch attempts.
 
 ### RQ9. Old code audit (90 min)
+
 Feeds: `TEARDOWN.md`.
-Sources: my old PayMesh repo.
+
+Sources: clean-slate decision (intentionally not reusing old PayMesh repo code).
+
 Done when: every area in `TEARDOWN.md` is marked keep, rewrite, or drop, with a reason.
+
 Answer:
--
+- **Clean-slate decision (`[opinion]`):** I am intentionally not reusing code or doing a line-by-line teardown of my old PayMesh repo so I can design the new version from first principles against Stripe-style API invariants (`D-001`–`D-017`), Paystack/Flutterwave specs, and explicit failure-mode testing.
+- **Verdicts in `TEARDOWN.md`:** All areas—including core payment rails, idempotency, row locking, inbound/outbound webhooks, SSRF guards, hashed API keys, team RBAC, admin backoffice, B2B withdrawals with verification tokens, tests, and docs—are marked `rewrite` so every v1 capability is built fresh with consistent invariants and Pest tests.
+
+Open questions:
+- Exact v1 permission matrix for team RBAC and audit-log requirements for admin backoffice actions.
+- Exact verification-token TTL, replay rules, and approval thresholds for B2B withdrawals.
 
 ---
 ## Day 3: providers, fraud link, decisions

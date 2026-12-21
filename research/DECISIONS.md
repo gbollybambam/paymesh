@@ -17,21 +17,21 @@ Consequences:
 ## Open decisions
 | # | Decision | Status |
 |---|---|---|
-| D-001 | Idempotency storage and expiry | open |
-| D-002 | Payload fingerprint method | open |
-| D-003 | Locking strategy (row lock, serializable, optimistic) | open |
-| D-004 | Payment state machine and allowed moves | open |
-| D-005 | Money type and currency handling | open |
-| D-006 | Inbound webhook verification and replay window | open |
-| D-007 | Outbound webhook signing, retry, and backoff | open |
-| D-008 | Outbox table shape | open |
-| D-009 | Routing health signals and circuit breaker rules | open |
-| D-010 | Failover safety (no double charge) | open |
+| D-001 | Idempotency storage and expiry | accepted |
+| D-002 | Payload fingerprint method | accepted |
+| D-003 | Locking strategy (row lock, serializable, optimistic) | accepted |
+| D-004 | Payment state machine and allowed moves | accepted |
+| D-005 | Money type and currency handling | accepted |
+| D-006 | Inbound webhook verification and replay window | accepted |
+| D-007 | Outbound webhook signing, retry, and backoff | accepted |
+| D-008 | Outbox table shape | accepted |
+| D-009 | Routing health signals and circuit breaker rules | accepted |
+| D-010 | Failover safety (no double charge) | accepted |
 | D-011 | Fraud-link contract and fail open or closed | open |
-| D-012 | ID prefixes, error shape, pagination, versioning | open |
-| D-013 | API key format, test and live separation | open |
+| D-012 | ID prefixes, error shape, pagination, versioning | accepted |
+| D-013 | API key format, test and live separation | accepted |
 | D-014 | Shape of `LedgerPort` and `ReconciliationPort` (empty) | open |
-| D-015 | `Payment` vs. `PaymentAttempt` separation & provider reference mapping | open |
+| D-015 | `Payment` vs. `PaymentAttempt` separation & provider reference mapping | accepted |
 | D-016 | `PaymentProviderPort` contract & capability/status normalization | open |
 | D-017 | Outbound webhook SSRF protection & egress policy | open |
 
@@ -200,11 +200,91 @@ Evidence: [verified] Transactional outbox writes event records in the same datab
 
 Consequences: Requires an `outbox_events` migration with composite index `(status, next_attempt_at)`, a periodic dispatcher/worker command, and separation between immutable `evt_` payloads and outbound delivery attempts (`D-007`).
 
+## D-009: Routing health signals and circuit breaker rules
+
+Status: proposed
+
+Context: PayMesh routes payments across Paystack and Flutterwave, and a degraded provider can cause cascading timeouts, worker exhaustion, or slow checkouts if traffic keeps hitting it.
+
+Options: 
+
+A) Maintain separate three-state circuit breakers (`CLOSED`, `OPEN`, `HALF-OPEN`) keyed by `(provider, operation, livemode)` (e.g., `paystack:charge:live`, `flutterwave:charge:live`), tripping on transport timeouts, `5xx`, sustained `429`s, and tail-latency breaches over a minimum sample window while ignoring `4xx` validation errors and card declines. 
+
+B) Use one global breaker across providers or trip breakers on issuer declines and validation failures.
+
+Decision: Option A — scope circuit breakers per `(provider, operation, livemode)` with `CLOSED` -> `OPEN` -> `HALF-OPEN` transitions driven by transport timeouts, `5xx`, rate-limit spikes, and latency thresholds, excluding `4xx` client errors and issuer declines.
+
+Why: Isolating provider/operation/mode prevents one rail's outage from taking down healthy traffic, and excluding declines/validation errors stops false outages.
+
+Evidence: [verified] Martin Fowler's circuit breaker pattern models `Closed`, `Open`, and `Half-Open` states to fail fast on faults and probe recovery (https://martinfowler.com/bliki/CircuitBreaker.html).
+
+Consequences: Requires a shared breaker-state store (Redis/DB) with atomic updates across workers, bounded `HALF-OPEN` probe concurrency, and operational override/reset hooks.
+
+## D-010: Failover safety (no double charge)
+
+Status: proposed
+
+Context: When Paystack times out on an in-flight charge, the outcome is ambiguous—the customer may already have been debited before the HTTP client gave up.
+
+Options: 
+
+A) Never retry the same timed-out `PaymentAttempt` onto Flutterwave; fence the attempt in `PROCESSING`/verifying, reconcile via status check and webhooks, and only route a new attempt to Flutterwave when Paystack's breaker is already `OPEN` pre-submission or Paystack explicitly confirms no charge occurred (never failing over on issuer declines). 
+
+B) Immediately retry the same charge on Flutterwave after any Paystack timeout or decline.
+
+Decision: Option A — prohibit blind failover retries on ambiguous timeouts; require `PROCESSING` fencing plus `verify()`/webhook reconciliation, and restrict Flutterwave failover to pre-flight `OPEN`-breaker routing or confirmed uncharged failures.
+
+Why: Retrying an ambiguous timeout across rails risks duplicate debits, while rerouting issuer declines wastes auth limits and triggers network fees.
+
+Evidence: [verified] Martin Fowler's circuit breaker guards external calls against cascading failures without prescribing blind duplicate execution (https://martinfowler.com/bliki/CircuitBreaker.html); [verified] Paystack requires server-side `verify()` inspection of `data.status` before granting value or treating an attempt as settled (https://paystack.com/docs/payments/verify-payments/).
+
+Consequences: Smart routing must consult breaker state before creating an attempt, reconciler jobs must resolve stuck `PROCESSING` rows, and tests must cover timeout-no-failover and decline-no-reroute scenarios.
+
+## D-012: ID prefixes, error shape, pagination, versioning
+
+Status: accepted
+
+Context: PayMesh needs a consistent, unambiguous API contract across resources, errors, list endpoints, and versioned routes so merchants and integrations do not guess shapes or leak internals.
+
+Options: 
+
+A) Use Stripe-style prefixed IDs (`pay_`, `plk_`, `wd_`, `key_`, `mer_`, `evt_`), `snake_case` JSON with `id`/`object`/`created`/`livemode`, a single `{ error: { type, code, message, param } }` envelope, mutually exclusive cursor pagination (`limit`, `starting_after`, `ending_before` with `{ object: "list", data: [], has_more }`), and `/v1` additive-only versioning with `X-Request-Id`. 
+
+B) Use unprefixed numeric IDs, offset pagination, ad-hoc error payloads per controller, and unversioned routes.
+
+Decision: Option A — standardize on `/v1` additive-only versioning, prefixed IDs, `snake_case` JSON, the canonical error envelope (`type`, `code`, `message`, `param`), mutually exclusive cursor pagination (`starting_after` / `ending_before`, `limit` 1–100), and `X-Request-Id` on responses.
+
+Why: Prefixed IDs prevent cross-resource confusion, cursor pagination avoids drift/duplicates under live writes, and a single error/request-ID contract simplifies merchant debugging and observability.
+
+Evidence: [verified] Stripe API list endpoints use mutually exclusive `limit` (1–100), `starting_after`, and `ending_before` cursors in reverse chronological order with `data` and `has_more` (https://docs.stripe.com/api/pagination); [verified] Stripe errors map HTTP status classes to typed error envelopes (`type`, `code`, `message`, `param`) (https://docs.stripe.com/api/errors).
+
+Consequences: Laravel API Resources, Form Requests, exception handlers, and cursor query builders must enforce the envelope and ordering rules consistently across `/v1`.
+
+## D-013: API key format, test and live separation
+
+Status: accepted
+
+Context: Merchants authenticate server-to-server requests with API keys that can move funds if leaked, over-scoped, mixed across environments, or rotated without downtime.
+
+Options: 
+
+A) Issue mode-explicit server keys (for example `sk_test_` / `sk_live_` for full/merchant secret keys and `rk_test_` / `rk_live_` for restricted keys, paired with `key_` record IDs), reveal plaintext once, store only a cryptographic hash plus lookup prefix/last-4, enforce least-privilege scopes and optional IP allowlists, support grace-period rotation with instant revocation on compromise, and enforce strict test/live isolation. 
+
+B) Store plaintext or reversible keys, allow one key across test and live modes, and rotate only by immediate cutover with no scopes or IP controls.
+
+Decision: Option A — enforce strict test/live isolation, one-time reveal, hash-at-rest storage with non-secret lookup prefix/last-4, least-privilege scopes, optional per-key IP allowlists (verified through trusted proxy config), timed overlap/grace-period rotation, and immediate revocation on compromise.
+
+Why: Scopes and optional IP restrictions shrink blast radius if a key leaks, overlap rotation prevents deploy-time outages, and instant revocation plus audit logs contain active compromise.
+
+Evidence: [verified] Stripe separates sandbox and live keys, recommends restricted API keys (RAKs) for least-privilege access, supports optional IP restrictions, and documents key rotation with a temporary expiration window plus immediate deletion on compromise (https://docs.stripe.com/keys; https://docs.stripe.com/keys/restricted-api-keys; https://docs.stripe.com/keys-best-practices; https://support.stripe.com/questions/protecting-against-compromised-api-keys).
+
+Consequences: Auth middleware must verify key hash, mode match (`livemode`), `expires_at` / `revoked_at`, required route scopes, and optional IP allowlists, while recording usage audit metadata and never logging raw secrets.
+
 ## D-015: `Payment` vs. `PaymentAttempt` separation & provider reference mapping
 
 Status: accepted
 
-Context: A single merchant payment may involve multiple execution attempts across providers (due to smart routing, retries, or failover), and each provider assigns its own transaction reference and status lifecycle.
+Context: A single merchant payment may involve multiple execution attempts across Paystack and Flutterwave (due to smart routing, retries, or failover), and each provider assigns its own transaction reference and status lifecycle.
 
 Options: 
 
@@ -214,8 +294,8 @@ B) Store a single `provider` and `provider_reference` column directly on the `pa
 
 Decision: Option A — separate `payments` (merchant-facing `pay_` intent and canonical state) from `payment_attempts` (provider-specific execution records with unique `(provider, provider_reference)` and a PostgreSQL partial unique index allowing at most one active attempt per `payment_id`).
 
-Why: Overwriting provider references on `payments` destroys audit history, breaks late webhook attribution for earlier attempts, and forces illegal state regressions (`FAILED -> PROCESSING`) during failover; separating attempts mirrors Stripe's PaymentIntent-vs-Charge model and guarantees unambiguous webhook/verify routing.
+Why: Overwriting provider references on `payments` destroys audit history, breaks late webhook attribution for earlier attempts, and forces illegal state regressions during failover; separating attempts mirrors Stripe's PaymentIntent-vs-Charge model and guarantees unambiguous webhook/verify routing.
 
 Evidence: [verified] Stripe separates the overarching `PaymentIntent` lifecycle from individual underlying `Charge` execution attempts so retries and payment failures preserve attempt history without resetting the parent intent (https://docs.stripe.com/payments/payment-intents; https://docs.stripe.com/api/payment_intents/object); [verified] PostgreSQL partial unique indexes (`CREATE UNIQUE INDEX ... WHERE status IN (...)`) enforce single-active-child invariants at the database level (https://www.postgresql.org/docs/current/indexes-partial.html).
 
-==Consequences: Inbound webhooks and `verify()` calls resolve the `PaymentAttempt` first via `(provider, provider_reference)` and then transition both the attempt and parent `Payment` under a row lock; smart routing (`D-010`) cannot spawn a second attempt while an active or succeeded attempt exists.
+Consequences: Inbound webhooks and `verify()` calls resolve the `PaymentAttempt` first via `(provider, provider_reference)` and then transition both the attempt and parent `Payment` under a row lock; smart routing (`D-010`) cannot spawn a second attempt while an active or succeeded attempt exists, and failover is blocked while an attempt remains `PROCESSING` awaiting `verify()` or webhook reconciliation.

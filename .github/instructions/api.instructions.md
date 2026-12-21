@@ -1,7 +1,7 @@
 ---
 applyTo: "backend/routes/**/*.php,backend/app/Http/**/*.php"
 ---
-# API rules (Stripe-style). DRAFT: locked after research, see research/DECISIONS.md
+# API rules (Stripe-style). Locked per research/DECISIONS.md (D-012, D-013).
 
 - Base path `/v1`. Inside a version, only additive changes.
 - JSON only. Keys are `snake_case`.
@@ -9,7 +9,7 @@ applyTo: "backend/routes/**/*.php,backend/app/Http/**/*.php"
 - IDs are a prefix plus a random string: `pay_`, `plk_`, `wd_`, `key_`, `mer_`, `evt_`.
 - Money is an integer in the smallest currency unit, with a lowercase ISO `currency` code. No floats.
 - Errors always use one shape: `{ "error": { "type", "code", "message", "param" } }`.
-  - Types (draft): `invalid_request_error`, `authentication_error`, `permission_error`, `idempotency_error`, `rate_limit_error`, `api_error`.
+  - Types: `invalid_request_error`, `authentication_error`, `permission_error`, `idempotency_error`, `rate_limit_error`, `api_error`.
   - `code` is a short machine string (`snake_case`). `message` is human-readable and safe to display. `param` names the offending field or `null`.
 - Idempotency (`Idempotency-Key` header):
   - Required on mutating money/resource endpoints (`POST /v1/payments`, `POST /v1/payment_links`, `POST /v1/withdrawals`, `POST /v1/api_keys`); optional on non-financial `POST`s; not used on inbound provider webhooks.
@@ -19,10 +19,10 @@ applyTo: "backend/routes/**/*.php,backend/app/Http/**/*.php"
     - If `completed`: replays saved response with `Idempotent-Replayed: true`.
     - If `in_progress`: returns `409 Conflict` (`idempotency_error`, code `idempotency_key_in_progress`) rather than executing twice.
     - If stale `in_progress` (worker crashed past lease timeout): recover/verify underlying payment state rather than blindly double-charging.
-  - Same key + different canonical payload: returns `422` or `409` with `idempotency_error` (`idempotency_key_mismatch`).
-- Lists use cursor pagination: `limit` (default `20`, max `100`), `starting_after`, `ending_before` with deterministic ordering. Response: `{ "object": "list", "data": [], "has_more": false }`.
+  - Same key + different canonical payload: returns `409 Conflict` with `idempotency_error` (`idempotency_key_mismatch`).
+- Lists use cursor pagination: `limit` (default `20`, min `1`, max `100`), mutually exclusive `starting_after` and `ending_before`, with deterministic ordering (`created_at DESC, id DESC`). Response: `{ "object": "list", "data": [], "has_more": false }`.
 - Every response (including errors) carries an `X-Request-Id` header. Log it on every request and outbound call.
-- API keys: secret keys (`sk_test_...`, `sk_live_...` or prefixed `key_...`) are shown once at creation. Store only a cryptographic hash (`hash_hmac` / SHA-256) plus non-secret lookup prefix/last-4.
+- API keys: mode-explicit secret keys (`sk_test_...` / `sk_live_...` and restricted `rk_test_...` / `rk_live_...`, tracked by `key_` records) are shown once at creation. Store only a cryptographic hash (`hash_hmac` / SHA-256) plus non-secret lookup prefix/last-4. Enforce least-privilege scopes, strict `livemode` isolation, optional per-key IP allowlists (via trusted proxy resolution), overlap/grace-period rotation, and instant revocation on compromise.
 - Outbound webhooks:
   - Event payload: `id` (`evt_`), `type`, `created`, `data.object`.
   - Signed header: `PayMesh-Signature: t=<unix>,v1=<hmac>` over `<t>.<raw body>`. Receivers should reject timestamps outside the allowed tolerance window and support dual-secret rotation.
