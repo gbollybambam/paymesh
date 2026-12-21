@@ -54,6 +54,16 @@ These are the selections made for T1. They do not change the separate payment-do
 
 The locked versions at validation time were Laravel `v13.48.0`, Pest `v4.7.8`, Pint `v1.33.0`, and Larastan `v3.16.0`.
 
+### GitHub Actions CI
+
+- `.github/workflows/ci.yml` runs CI on pushes and pull requests.
+- The quality job uses PHP 8.3 and PostgreSQL 18 with database `paymesh`, user `paymesh`, and port `5432`, matching `compose.yaml`.
+- Redis 8 is also available as a service container for Laravel cache tests.
+- Composer dependencies are installed from `backend/`.
+- CI runs Pint with `--test`, Larastan level 8, and the complete Pest suite, all with `backend/` as the working directory.
+- `phpunit.xml` allows shell environment values to override its Compose host defaults, so GitHub Actions can reach the published service containers through `127.0.0.1`.
+- `InfrastructureConnectivityTest.php` also asserts that Laravel's active database configuration uses pgsql, database `paymesh`, username `paymesh`, and port `5432`.
+
 ## Runtime configuration
 
 ### Startup script behavior
@@ -138,6 +148,10 @@ This exercises the first-run initialization path from a clean local environment.
 | `docker compose exec -T app vendor/bin/phpstan analyse --no-progress` | Passed: Larastan level 8 reported no errors. |
 | `curl.exe --fail --silent --show-error http://127.0.0.1:8081/up` | Passed: returned the Laravel “Application up” health page. |
 | Earlier `composer validate`, PHP syntax lint, and `docker compose config --quiet` checks | Passed before the final Dockerfile storage-directory adjustment; the final Docker image build and live Compose startup subsequently succeeded with that adjustment. |
+| PHP 8.3 Docker validation of `vendor/bin/pest` | Passed: 4 infrastructure tests passed. |
+| PHP 8.3 Docker validation of `vendor/bin/pint --test` | Passed: all 21 PHP files clean. |
+| PHP 8.3 Docker validation of `vendor/bin/phpstan analyse` | Passed: Larastan level 8 reported no errors. |
+| Temporary deliberately failing Pest test | Passed as a red-check validation: the test suite failed because `true` was expected to be `false`; the temporary test was removed afterward. |
 
 ## Repository state and remaining verification
 
