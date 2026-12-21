@@ -240,6 +240,26 @@ Evidence: [verified] Martin Fowler's circuit breaker guards external calls again
 
 Consequences: Smart routing must consult breaker state before creating an attempt, reconciler jobs must resolve stuck `PROCESSING` rows, and tests must cover timeout-no-failover and decline-no-reroute scenarios.
 
+## D-011: Fraud-link contract and fail open or closed
+
+Status: proposed
+
+Context: PayMesh integrates an external fraud-risk service (`money-mule-detector`, still finalizing ML thresholds) to score payments and payouts without coupling core payment state machines to model internals.
+
+Options: 
+
+A) Use a versioned JSON risk contract (`allow`, `step_up`, `hold`, `risk_level`, `score`, `reason_codes`, `model_version`) with a tight timeout budget and explicit per-`livemode` fallback (fail-closed on withdrawals/high-risk live flows; optional fail-open only on explicitly flagged low-risk/test paths). 
+
+B) Hardcode ML feature queries in Laravel and fail-open unconditionally on timeouts.
+
+Decision: Option A — decouple PayMesh behind a versioned fraud-link contract with bounded timeouts and fail-closed default on withdrawals/high-risk `livemode` mutations until `money-mule-detector` lock-in completes.
+
+Why: Prevents checkout stalls during detector degradation, keeps money-mule signals auditable, and avoids silent high-risk payouts when risk scoring is unavailable.
+
+Evidence: [verified] Stripe Radar models risk evaluations with explicit outcomes/risk levels (including unknown/unavailable evaluation states) and action rules (`allow`, `review`/step-up, `block`) (https://docs.stripe.com/radar/transaction-risk-prevention); [opinion] PayMesh `money-mule-detector` contract pending `W2-T5` / `v0.2.0`.
+
+Consequences: Add a `FraudEvaluatorPort` abstraction, record `risk_level` and `model_version` on payment/withdrawal audit trails, and backfill final score thresholds after `money-mule-detector` ships.
+
 ## D-012: ID prefixes, error shape, pagination, versioning
 
 Status: accepted
@@ -299,3 +319,24 @@ Why: Overwriting provider references on `payments` destroys audit history, break
 Evidence: [verified] Stripe separates the overarching `PaymentIntent` lifecycle from individual underlying `Charge` execution attempts so retries and payment failures preserve attempt history without resetting the parent intent (https://docs.stripe.com/payments/payment-intents; https://docs.stripe.com/api/payment_intents/object); [verified] PostgreSQL partial unique indexes (`CREATE UNIQUE INDEX ... WHERE status IN (...)`) enforce single-active-child invariants at the database level (https://www.postgresql.org/docs/current/indexes-partial.html).
 
 Consequences: Inbound webhooks and `verify()` calls resolve the `PaymentAttempt` first via `(provider, provider_reference)` and then transition both the attempt and parent `Payment` under a row lock; smart routing (`D-010`) cannot spawn a second attempt while an active or succeeded attempt exists, and failover is blocked while an attempt remains `PROCESSING` awaiting `verify()` or webhook reconciliation.
+
+
+## D-016: `PaymentProviderPort` contract & capability/status normalization
+
+Status: accepted
+
+Context: PayMesh integrates both Paystack and Flutterwave, which differ in API paths, status strings, webhook signing schemes (Paystack `Paystack-Signature` HMAC-SHA512 over `<t>.<raw_body>` with ±300s tolerance vs. Flutterwave v4 `flutterwave-signature` base64 HMAC-SHA256 over raw body or v3 `verif-hash`), and payout payloads.
+
+Options: 
+
+A) Define a single `PaymentProviderPort` interface (`initialize`, `verify`, `parseWebhook`, `payout`) returning a normalized `ProviderResult` DTO with canonical `D-004` states, failure class (`retryable`, `decline`, `ambiguous`, `terminal`), integer minor-unit amount, currency, and provider reference—isolating all raw provider quirks inside adapters. 
+
+B) Let controllers and services branch on provider-specific status strings, headers, and response shapes directly.
+
+Decision: Option A — enforce `PaymentProviderPort` as the sole boundary for Paystack and Flutterwave adapters, normalizing statuses to `D-004` (`INITIALIZED`, `PROCESSING`, `SUCCESS`, `FAILED`, `EXPIRED`/`CANCELLED`) case-insensitively and always requiring server-side `verify()` confirmation of `amount`, `currency`, and reference before transitioning to `SUCCESS`.
+
+Why: Core payment orchestration, routing (`D-009`/`D-010`), and reconciliation remain decoupled from provider API versions and status drift, while preventing bugs such as mistaking Paystack's top-level HTTP `status` for `data.status` or mixing Flutterwave v3/v4 webhook verification schemes.
+
+Evidence: [verified] Paystack verify returns transaction state in `data.status` (distinct from top-level `status`) and signs webhooks via `Paystack-Signature` HMAC-SHA512 with a 300s window (https://paystack.com/docs/payments/verify-payments/; https://paystack.com/docs/payments/webhooks/); [verified] Flutterwave requires server-side verification after webhooks and uses `flutterwave-signature` (base64 HMAC-SHA256 on v4) or `verif-hash` (v3) (https://developer.flutterwave.com/v4/docs/webhooks; https://hookdeck.com/webhooks/platforms/guide-to-flutterwave-webhooks-features-and-best-practices).
+
+Consequences: Each adapter must implement `verifyWebhookSignature` over exact raw bytes, map statuses strictly to `D-004` without regressing terminal `SUCCESS` on post-settlement reversals, and pass contract tests covering both Paystack and Flutterwave (pinning the active Flutterwave API version before implementation).
