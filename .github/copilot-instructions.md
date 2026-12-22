@@ -53,6 +53,13 @@ Use this format and wait for my answer:
   - **Proposals (not done):** extras left out.
   - **Risks:** up to 3 concrete risks (omit if none). Be direct. No fluff or recaps.
 
+## Environment & Validation (strict)
+- Always run Pest, Pint, and PHPStan inside the Docker `app` service—never on the Windows host.
+- Use `research/TARGETS.md` (not root `TARGETS.md`).
+- Run PHPStan with `--memory-limit=512M`:
+  `docker compose exec app php -d memory_limit=512M vendor/bin/phpstan analyse`
+- Pest tests should use `$this->getJson()` / `$this->postJson()` / `$this->withHeader()` closures and generic `TestResponse` PHPDocs so Larastan stays green on the first try.
+
 ## Never do
 - Never run `git commit`, `git push`, or `git merge`. Never touch `main`. I do the git work.
 - Never install packages or add dependencies without asking.

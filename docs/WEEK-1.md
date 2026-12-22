@@ -54,16 +54,6 @@ These are the selections made for T1. They do not change the separate payment-do
 
 The locked versions at validation time were Laravel `v13.48.0`, Pest `v4.7.8`, Pint `v1.33.0`, and Larastan `v3.16.0`.
 
-### GitHub Actions CI
-
-- `.github/workflows/ci.yml` runs CI on pushes and pull requests.
-- The quality job uses PHP 8.3 and PostgreSQL 18 with database `paymesh`, user `paymesh`, and port `5432`, matching `compose.yaml`.
-- Redis 8 is also available as a service container for Laravel cache tests.
-- Composer dependencies are installed from `backend/`.
-- CI runs Pint with `--test`, Larastan level 8, and the complete Pest suite, all with `backend/` as the working directory.
-- `phpunit.xml` allows shell environment values to override its Compose host defaults, so GitHub Actions can reach the published service containers through `127.0.0.1`.
-- `InfrastructureConnectivityTest.php` also asserts that Laravel's active database configuration uses pgsql, database `paymesh`, username `paymesh`, and port `5432`.
-
 ## Runtime configuration
 
 ### Startup script behavior
@@ -148,10 +138,6 @@ This exercises the first-run initialization path from a clean local environment.
 | `docker compose exec -T app vendor/bin/phpstan analyse --no-progress` | Passed: Larastan level 8 reported no errors. |
 | `curl.exe --fail --silent --show-error http://127.0.0.1:8081/up` | Passed: returned the Laravel “Application up” health page. |
 | Earlier `composer validate`, PHP syntax lint, and `docker compose config --quiet` checks | Passed before the final Dockerfile storage-directory adjustment; the final Docker image build and live Compose startup subsequently succeeded with that adjustment. |
-| PHP 8.3 Docker validation of `vendor/bin/pest` | Passed: 4 infrastructure tests passed. |
-| PHP 8.3 Docker validation of `vendor/bin/pint --test` | Passed: all 21 PHP files clean. |
-| PHP 8.3 Docker validation of `vendor/bin/phpstan analyse` | Passed: Larastan level 8 reported no errors. |
-| Temporary deliberately failing Pest test | Passed as a red-check validation: the test suite failed because `true` was expected to be `false`; the temporary test was removed afterward. |
 
 ## Repository state and remaining verification
 
@@ -176,4 +162,159 @@ Export DB_PASSWORD for Compose so PostgreSQL receives the same password as Larav
 Run docker compose up --detach --wait; PostgreSQL and Redis must pass health checks before app is healthy.
 The app health check boots Laravel, queries PostgreSQL, and pings Redis; Nginx then checks Laravel's /up endpoint.
 When all health checks pass, use the app at localhost:8081 and Mailpit at localhost:8026; reruns retain local credentials and PostgreSQL data.
+```
+
+# Week 1 — T2: GitHub Actions CI
+
+## Scope and completion criteria
+
+This note records the CI workflow that runs Pint, Larastan, and Pest against PostgreSQL 18, matching `compose.yaml`. The checks use PHP 8.3 and run from `backend/`.
+
+The requested outcome was:
+
+1. Run Pint, Larastan, and Pest on pushes and pull requests.
+2. Execute Pest against a real PostgreSQL service container rather than SQLite.
+3. Use the same PostgreSQL major version and database identity as Compose.
+4. Ensure a deliberately failing Pest test makes the check fail, and the passing suite returns it to green.
+
+## Decisions
+
+| Topic | Decision | Detail |
+| --- | --- | --- |
+| PHP | PHP 8.3 | Confirmed for CI; matches `backend/composer.json` and the Compose PHP image. |
+| PostgreSQL | PostgreSQL 18 | Matches the `postgres:18` image in `compose.yaml`. |
+| CI database | `paymesh`, user `paymesh`, port `5432` | Matches Compose; CI uses a non-production test password. |
+| Working directory | `backend/` | Composer install and all three quality checks run from the backend directory. |
+| Service networking | `127.0.0.1` from the runner | PostgreSQL and Redis service ports are published to the GitHub Actions runner; PHPUnit permits these environment overrides. |
+
+## What was added or changed
+
+- `.github/workflows/ci.yml` defines the push and pull-request workflow, PHP 8.3 setup, PostgreSQL 18 and Redis 8 service containers, Composer install, and Pint/Larastan/Pest steps.
+- `backend/phpunit.xml` no longer forces the Compose-only `postgres` and `redis` hostnames, allowing CI environment variables to point to the runner's published service ports.
+- `backend/tests/Feature/InfrastructureConnectivityTest.php` asserts that the configured database connection is pgsql and its database, username, and port match Compose.
+
+## Validation performed
+
+All local checks ran in the PHP 8.3 Compose app container against PostgreSQL 18 and Redis 8.
+
+| Command or check | Result |
+| --- | --- |
+| `docker compose exec -T -e DB_PASSWORD=paymesh -e REDIS_HOST=redis app vendor/bin/pint --test` | Passed: all 21 PHP files clean. |
+| `docker compose exec -T -e DB_PASSWORD=paymesh -e REDIS_HOST=redis app vendor/bin/phpstan analyse` | Passed: no Larastan errors. |
+| `docker compose exec -T -e DB_PASSWORD=paymesh -e REDIS_HOST=redis app vendor/bin/pest` | Passed: 4 infrastructure tests, 7 assertions. |
+| Temporary deliberately failing Pest test | Confirmed the suite exits non-zero with a failed test; the temporary test was removed, and Pest passed afterward. |
+| GitHub-hosted Actions run | Not run locally; a hosted run is needed to verify the workflow on GitHub's runner. |
+
+## Pseudocode walkthrough
+
+```text
+Start PostgreSQL 18 and Redis 8 service containers and wait for their health checks.
+Install PHP 8.3 and required extensions on the GitHub Actions runner.
+Install Composer dependencies from backend/.
+Run Pint in test mode, Larastan, and Pest from backend/.
+If any command fails, fail the CI job; a passing run completes green.
+```
+
+# Week 1 — T3: API foundation
+
+## Scope and completion criteria
+
+This note records T3's API foundation: `/v1` routing, request IDs on responses, and the D-012 JSON error envelope. No payment, authentication, or other resource endpoints were added.
+
+T3's requested outcome was:
+
+1. Register `/v1` as the API route prefix.
+2. Generate an `X-Request-Id` for every response, including errors.
+3. Return API errors in the single D-012 envelope without exposing stack traces, SQL, or filesystem paths.
+4. Cover 404, 405, validation 422, authentication 401, permission 403, and unexpected 500 responses with Pest tests.
+
+## Decisions
+
+| Topic | Decision | Detail |
+| --- | --- | --- |
+| Validation status | 422 | Use Laravel's validation status and return `invalid_request_error` with the offending `param`. |
+| Request ID | `req_` plus 32 random alphanumeric characters | Set the value in `X-Request-Id`; do not accept or reuse a caller-supplied ID. |
+| Error mapping | Stable D-012 types and codes | 404/405/422 use `invalid_request_error`; 401 uses `authentication_error`; 403 uses `permission_error`; 500 uses `api_error`. Non-validation errors set `param` to `null`. |
+| Error messages | Generic, safe messages | Do not include exception messages or other internal details in API error bodies. |
+| Route scope | `/v1` prefix only | Register the API route file with the `v1` prefix; add no feature endpoints in T3. |
+
+These decisions follow D-012 and the approved T3 contract. They do not change the separate payment-domain decisions in `research/DECISIONS.md`.
+
+## What was added or changed
+
+### `backend/`
+
+- `routes/api.php` is the API route file; Laravel registers it with the `v1` prefix.
+- `bootstrap/app.php` prepends the request-ID middleware and selects JSON rendering for `/v1` errors.
+- The exception renderer returns `{ "error": { "type", "code", "message", "param" } }` for `/v1` validation, authentication, authorization, 404, 405, and unexpected errors.
+- `app/Http/Middleware/RequestId.php` creates a fresh `req_` ID, logs the ID with the request, and adds it to the response header.
+- `tests/Feature/ApiErrorEnvelopeTest.php` covers the error contract and request-ID behavior using test-only routes.
+- `tests/Pest.php` defines a shared request-ID assertion that checks `^req_[A-Za-z0-9]{32}$`.
+
+No API resource, API-key authentication flow, database schema, or provider integration was added.
+
+## Error behavior
+
+| HTTP status | D-012 type | Code | `param` |
+| --- | --- | --- | --- |
+| 404 | `invalid_request_error` | `resource_missing` | `null` |
+| 405 | `invalid_request_error` | `method_not_allowed` | `null` |
+| 422 | `invalid_request_error` | `invalid_request` | First invalid parameter name |
+| 401 | `authentication_error` | `authentication_required` | `null` |
+| 403 | `permission_error` | `permission_denied` | `null` |
+| 500 | `api_error` | `internal_error` | `null` |
+
+Messages are generic. The 500 response does not return the exception message, SQL, stack trace, or filesystem paths. The response header is generated independently of any incoming `X-Request-Id`.
+
+## Test coverage added
+
+`ApiErrorEnvelopeTest.php` contains eight feature tests:
+
+1. **`returns a D-012 error for an unknown v1 route`** — checks the 404 envelope and request ID.
+2. **`returns a D-012 error when a v1 route does not allow the method`** — checks the 405 envelope and request ID.
+3. **`returns a validation error with the invalid parameter`** — checks 422, `invalid_request_error`, and the invalid field name.
+4. **`returns an authentication error for an unauthenticated request`** — checks the 401 error type and envelope.
+5. **`returns a permission error for a forbidden request`** — checks the 403 error type and envelope.
+6. **`returns a sanitized api error for an unexpected exception`** — checks the 500 `api_error` and absence of exception, SQL, stack, and path details in the response.
+7. **`adds a request id to a successful v1 response`** — checks the header on a successful response.
+8. **`generates a fresh request id for each response`** — checks that IDs differ between responses and that an incoming ID is not reused.
+
+Every test invokes the shared request-ID assertion.
+
+## Issues encountered and their fixes
+
+1. **Pest was initially unavailable on the Windows host.** The locked Composer dependencies were restored with `composer install`; no dependency manifest was changed.
+2. **The Windows-host full Pest run could not reach the Compose PostgreSQL hostname and lacked the PHP Redis extension.** Validation was moved into Compose as requested.
+3. **The existing Compose PostgreSQL volume rejected the configured password.** No credentials or existing data were changed. An isolated Compose project with a fresh validation volume was used instead; its containers were stopped after validation and its volume was retained.
+4. **PHPStan's default 128 MB limit was insufficient.** The approved command-only `512M` override allowed analysis to complete without changing PHP configuration.
+5. **PHPStan initially could not infer Pest's Laravel test-case methods and flagged the generic `TestResponse` helper.** Explicit `TestCase` annotations were added to test closures, and the shared helper was typed to accept the nullable header value.
+
+## Validation performed
+
+All final checks ran inside the isolated Docker Compose app container.
+
+| Command or check | Result |
+| --- | --- |
+| `docker compose -p paymesh-t3-validation exec -T app php vendor/bin/pest` | Passed: 12 tests, 52 assertions. |
+| `docker compose -p paymesh-t3-validation exec -T app php vendor/bin/pint bootstrap/app.php app/Http/Middleware/RequestId.php routes/api.php tests/Pest.php tests/Feature/ApiErrorEnvelopeTest.php` | Passed: all five changed PHP files formatted. |
+| `docker compose -p paymesh-t3-validation exec -T app php vendor/bin/pint --test bootstrap/app.php app/Http/Middleware/RequestId.php routes/api.php tests/Pest.php tests/Feature/ApiErrorEnvelopeTest.php` | Passed: all five changed PHP files clean. |
+| `docker compose -p paymesh-t3-validation exec -T app php -d memory_limit=512M vendor/bin/phpstan analyse` | Passed: no errors. |
+| `git diff --check` | Passed. |
+
+The isolated app, PostgreSQL, and Redis containers were stopped after the checks. The isolated Compose volume was not deleted.
+
+## Not tested
+
+- API-key validation and real authentication/authorization middleware are not part of T3; the 401/403 tests exercise Laravel exception mapping.
+- The response-leak test does not assert exception-log contents.
+- Request-ID log emission is implemented but not asserted by a test.
+
+## Pseudocode walkthrough
+
+```text
+Register Laravel's API route file with the /v1 prefix.
+For each request, generate req_ plus 32 random alphanumeric characters and log the ID.
+Dispatch the request and render /v1 exceptions as JSON using the approved D-012 mapping.
+Return the response with the generated X-Request-Id header.
+For unexpected errors, return only the generic api_error message and null param.
 ```
