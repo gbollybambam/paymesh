@@ -4,7 +4,13 @@ declare(strict_types=1);
 
 namespace App\Providers;
 
+use App\Models\User;
+use Illuminate\Auth\Notifications\ResetPassword;
+use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
+use Illuminate\Support\Str;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -21,6 +27,47 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
-        //
+        RateLimiter::for('dashboard-login', static function (Request $request): Limit {
+            $email = Str::lower(trim((string) $request->input('email')));
+
+            return Limit::perMinute(5)->by(
+                'dashboard-login:'.hash('sha256', $email).':'.$request->ip(),
+            );
+        });
+
+        RateLimiter::for('dashboard-register', static function (Request $request): Limit {
+            return Limit::perMinute(5)->by('dashboard-register:'.$request->ip());
+        });
+
+        RateLimiter::for('dashboard-forgot-password', static function (Request $request): array {
+            $email = Str::lower(trim((string) $request->input('email')));
+
+            return [
+                Limit::perMinute(3)->by('dashboard-forgot-email:'.hash('sha256', $email)),
+                Limit::perMinute(5)->by('dashboard-forgot-ip:'.$request->ip()),
+            ];
+        });
+
+        RateLimiter::for('dashboard-verification-resend', static function (Request $request): array {
+            $email = Str::lower(trim((string) $request->input('email')));
+            $userId = User::query()->where('email', $email)->value('id');
+            $accountKey = $userId === null
+                ? 'email:'.hash('sha256', $email)
+                : 'user:'.$userId;
+
+            return [
+                Limit::perMinute(3)->by('dashboard-verification-account:'.$accountKey),
+                Limit::perMinute(5)->by('dashboard-verification-ip:'.$request->ip()),
+            ];
+        });
+
+        ResetPassword::createUrlUsing(static function (User $user, string $token): string {
+            $url = rtrim((string) config('app.dashboard_url'), '/').'/reset-password';
+
+            return $url.'?'.http_build_query([
+                'token' => $token,
+                'email' => $user->email,
+            ]);
+        });
     }
 }

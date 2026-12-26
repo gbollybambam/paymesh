@@ -8,7 +8,9 @@ use Illuminate\Auth\AuthenticationException;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
+use Illuminate\Http\Exceptions\ThrottleRequestsException;
 use Illuminate\Http\Request;
+use Illuminate\Routing\Exceptions\InvalidSignatureException;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
 use Symfony\Component\HttpKernel\Exception\MethodNotAllowedHttpException;
@@ -24,6 +26,7 @@ return Application::configure(basePath: dirname(__DIR__))
     )
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->prepend(RequestId::class);
+        $middleware->statefulApi();
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         $exceptions->shouldRenderJsonWhen(
@@ -48,6 +51,20 @@ return Application::configure(basePath: dirname(__DIR__))
                     'type' => 'authentication_error',
                     'code' => 'authentication_required',
                     'message' => 'Authentication is required.',
+                    'param' => null,
+                ],
+                $exception instanceof ThrottleRequestsException => [
+                    'status' => 429,
+                    'type' => 'rate_limit_error',
+                    'code' => 'rate_limit_exceeded',
+                    'message' => 'Too many requests. Please try again later.',
+                    'param' => null,
+                ],
+                $exception instanceof InvalidSignatureException => [
+                    'status' => 403,
+                    'type' => 'permission_error',
+                    'code' => 'permission_denied',
+                    'message' => 'You do not have permission to perform this action.',
                     'param' => null,
                 ],
                 $exception instanceof AuthorizationException || $exception instanceof AccessDeniedHttpException => [

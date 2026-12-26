@@ -20,7 +20,8 @@ T1's requested outcome was:
 | PHP | PHP 8.3 | The PHP-FPM image is `php:8.3-fpm-bookworm`; Composer requires `^8.3`. |
 | Local orchestration | Custom Docker Compose stack | Use Nginx, PHP-FPM, PostgreSQL, Redis, and Mailpit rather than Laravel Sail. |
 | Database | PostgreSQL 18 | The service uses `postgres:18` and persists data in the named `postgres-data` volume. |
-| Cache / queue / session store | Redis 8 | The service uses `redis:8`; Laravel uses Redis for its configured cache, queue, and session drivers. |
+| Cache / queue store | Redis 8 | The service uses `redis:8`; Laravel uses Redis for its configured cache and queue drivers. |
+| Session store | PostgreSQL database sessions | As of T4, browser sessions use the `sessions` table so password reset can revoke all sessions immediately. |
 | Email testing | Mailpit | SMTP is available to containers at `mailpit:1025`; the web interface is bound to `127.0.0.1:8026`. |
 | PHP static analysis | Larastan level 8 | `backend/phpstan.neon` sets level 8 and analyzes `app`, `routes`, and `tests`. |
 | Startup interface | `./dev up` | Run from the repository root in Git Bash or WSL2. |
@@ -77,7 +78,7 @@ The local `.env` is ignored by Git. It contains per-checkout secrets and must no
 | `app` | PHP 8.3-FPM running Laravel from `/var/www/html`; uses `backend/.env`; the backend working tree is mounted into the container. `vendor`, Laravel storage, and bootstrap cache use named volumes. | Waits for healthy PostgreSQL and Redis. Its health check boots Laravel, runs `select 1` against PostgreSQL, and pings Redis. |
 | `web` | Nginx stable Alpine image; serves `backend/public` and forwards PHP to `app:9000`. Host mapping is `127.0.0.1:8081:80`. | Waits for healthy `app`; checks `http://127.0.0.1/up` inside the container. |
 | `postgres` | PostgreSQL 18; database and user are both `paymesh`; the password comes from `POSTGRES_PASSWORD`. Data is stored in the `postgres-data` named volume mounted at `/var/lib/postgresql`. | Uses `pg_isready -U paymesh -d paymesh`. |
-| `redis` | Redis 8, used by Laravel for cache, queue, and session configuration. | Uses `redis-cli ping`. |
+| `redis` | Redis 8, used by Laravel for cache and queue configuration. | Uses `redis-cli ping`. |
 | `mailpit` | Mail-capture SMTP server; SMTP is exposed to other Compose services on port 1025, and its web interface is host-bound at `127.0.0.1:8026:8025`. | The Mailpit image reports health status, and `docker compose up --wait` waits for it. |
 
 PostgreSQL and Redis are available to Laravel by the Compose hostnames `postgres` and `redis`; neither service is published on a host port. The application is at `http://localhost:8081`, and the Mailpit interface is at `http://localhost:8026`.
@@ -317,4 +318,139 @@ For each request, generate req_ plus 32 random alphanumeric characters and log t
 Dispatch the request and render /v1 exceptions as JSON using the approved D-012 mapping.
 Return the response with the generated X-Request-Id header.
 For unexpected errors, return only the generic api_error message and null param.
+```
+
+# Week 1 — T4: Merchant dashboard authentication
+
+## Scope and completion criteria
+
+This note records T4's merchant dashboard authentication endpoints, their anti-enumeration behavior, cookie-session configuration, token flows, rate limits, persistence, and validation.
+
+T4's requested outcome was:
+
+1. Register a user and their first merchant, then support login and logout.
+2. Verify email addresses and allow password reset through short-lived, single-use tokens.
+3. Use Sanctum stateful cookie sessions for the Next.js dashboard; do not return JavaScript-stored bearer tokens.
+4. Enforce the approved password policy and rate limits without disclosing whether an account exists.
+5. Keep `/v1` errors in the D-012 envelope and include `X-Request-Id` on success, errors, and throttled responses.
+
+MFA, CAPTCHA, zxcvbn-ts, email-change, and external breached-password checks remain outside T4.
+
+## Decisions
+
+| Topic | Decision | Detail |
+| --- | --- | --- |
+| Auth routes | `/v1/dashboard/auth` JSON namespace | Register, login, logout, forgot/reset password, verification resend, and signed verification use this namespace. |
+| Account IDs | Bigint internal `id` plus random public IDs | Users use `usr_...`; merchants use `mrc_...`. Database locks and session ownership use internal IDs. |
+| Browser auth | Sanctum stateful cookie sessions | Login regenerates the session ID. Logout invalidates the session and regenerates the CSRF token. Credentialed CORS is restricted to `DASHBOARD_URL`; `X-Request-Id` is exposed to the frontend. |
+| Session persistence | PostgreSQL database sessions | `SESSION_DRIVER=database`; password reset deletes every session row for the user in the same transaction as the password update. |
+| Password hashing | Argon2id with Laravel defaults | Passwords accept 15–128 characters, including spaces and Unicode, without composition rules or truncation. |
+| Signup | One transaction for user and first merchant | A duplicate email gets the same HTTP status and JSON body as a new signup and creates no additional user or merchant. Verification mail is sent only after a new account is committed. |
+| Login privacy | Identical generic 401 for unknown, disabled, unverified, or wrong-password accounts | Disabled accounts use nullable `users.disabled_at`; the error is `authentication_error` / `authentication_required`. |
+| Password reset | Laravel password broker, 60-minute expiry, single use | The email link targets `{DASHBOARD_URL}/reset-password`; a successful reset changes the password and revokes all database-backed sessions. |
+| Email verification | Signed link expires after 60 minutes | The link contains the user's public ID and email hash. Verification and resend are idempotent for already-verified accounts. |
+| Rate limits | Independent limits with prefixed keys | Login: 5/min per normalized email+IP; register: 5/min per IP; forgot-password: 3/min per email and 5/min per IP; verification resend: 3/min per internal account ID and 5/min per IP. Forgot-password limits are independent from login throttling. |
+| Error handling | D-012 envelope for throttles and invalid signatures | Throttles return 429 `rate_limit_error` / `rate_limit_exceeded`; invalid or expired signed verification links return the canonical 403 permission error. |
+
+These are the confirmed T4 behaviors. They do not change the separate payment-domain decisions in `research/DECISIONS.md`.
+
+## What was added or changed
+
+### Routes and request handling
+
+- `backend/routes/api.php` registers:
+  - `POST /v1/dashboard/auth/register`
+  - `POST /v1/dashboard/auth/login`
+  - `POST /v1/dashboard/auth/logout`
+  - `POST /v1/dashboard/auth/forgot-password`
+  - `POST /v1/dashboard/auth/reset-password`
+  - `POST /v1/dashboard/auth/email/verification-notification`
+  - `GET /v1/dashboard/auth/email/verify/{id}/{hash}`
+- `backend/bootstrap/app.php` enables Sanctum's stateful API middleware and maps throttles and invalid signatures through the D-012 renderer. The global request-ID middleware continues to add `X-Request-Id`.
+- `backend/config/sanctum.php` includes the configured dashboard host among stateful domains. `backend/config/cors.php` permits credentialed requests only from the dashboard origin and exposes `X-Request-Id`.
+- `backend/app/Http/Requests/Dashboard/` contains request validation; dashboard auth services own the registration transaction, credential checks, reset operation, verification, and session revocation.
+
+### Persistence, configuration, and notifications
+
+- Migrations create `users`, `merchants`, `password_reset_tokens`, and database-backed `sessions`. Users have unique public IDs and email addresses, nullable `disabled_at` and `email_verified_at`; merchants have unique `mrc_` public IDs and a `user_id` foreign key.
+- `User` and `Merchant` models expose their relationship and casts; factories support database-backed feature tests.
+- `DashboardVerifyEmail` builds a signed URL using the public user ID. Password-reset emails use the configured dashboard URL.
+- `backend/config/hashing.php` selects Argon2id. `backend/config/auth.php` sets 60-minute reset and verification expiry; the custom request limiters own forgot-password throttling.
+- `backend/.env.example` and the local ignored `backend/.env` select the database session driver. `backend/config/app.php` reads `DASHBOARD_URL`, defaulting to `APP_URL` when unset.
+- `laravel/sanctum` v4.5.0 is locked in Composer.
+- `backend/phpunit.xml` uses PostgreSQL and database sessions. General feature tests use the existing fast bcrypt test cost; the long-Unicode-password test explicitly exercises Argon2id.
+
+## Success response contract
+
+| Endpoint | Success response |
+| --- | --- |
+| Register | HTTP 200; `{"message":"If the email can be registered, check your inbox for next steps."}` for both new and duplicate email. |
+| Login / logout | HTTP 200; `{"authenticated":true}` / `{"authenticated":false}`. |
+| Forgot password | HTTP 200; `{"message":"If the account exists, password reset instructions will be sent."}` for existing and unknown email. |
+| Reset password | HTTP 200; `{"message":"Your password has been reset."}`. |
+| Verification resend | HTTP 200; `{"message":"If the account requires verification, instructions will be sent."}` for eligible, verified, or unknown email. |
+| Verification link | HTTP 200; `{"message":"Email address verified."}`; repeating a valid link is safe. |
+
+Validation errors and authentication failures use the established D-012 error envelope. All these responses, including 429 throttles, carry `X-Request-Id`.
+
+## Test coverage added
+
+`backend/tests/Feature/DashboardAuthTest.php` contains 23 feature tests:
+
+1. **`allows credentialed dashboard-origin requests and exposes the request id`** — checks credentialed CORS preflight and request-ID exposure.
+2. **`registers a merchant and user together with public ids and sends verification`** — checks the first merchant, `usr_`/`mrc_` IDs, verification notification, and the public-ID link.
+3. **`returns the same neutral response for duplicate registration without creating another merchant`** — checks response equality and no duplicate records.
+4. **`rejects passwords outside the length policy without creating an account`** — checks the 15-character minimum and D-012 validation error.
+5. **`accepts a 128-character unicode password longer than 72 bytes`** — checks the maximum accepted length and Argon2id hash.
+6. **`rejects registration passwords longer than 128 characters without truncating them`** — checks rejection of 129 characters.
+7. **`limits registration to five attempts per ip with the D-012 rate limit error`** — checks 429, the rate-limit envelope, and `X-Request-Id`.
+8. **`logs in a verified user with an authenticated cookie session`** — checks authentication and session-ID regeneration.
+9. **`uses the same generic login error for unknown, disabled, unverified, and wrong-password accounts`** — checks identical 401 status and body.
+10. **`limits login to five attempts per normalized email and ip`** — checks normalization and the 5/min limit.
+11. **`logs out by invalidating the session and regenerating the csrf token`** — checks logout and CSRF-token rotation.
+12. **`returns the same neutral forgot-password response for existing and unknown emails`** — checks anti-enumeration and the dashboard reset URL.
+13. **`limits forgot-password requests to three per email`** — checks the per-email limit.
+14. **`limits forgot-password requests to five per ip across different emails`** — checks the independent per-IP limit.
+15. **`keeps forgot-password usable when login attempts are rate limited`** — checks the login and reset limiters do not block each other.
+16. **`resets the password once and revokes all database-backed sessions`** — checks password change, single use, and removal of all user session rows.
+17. **`rejects expired password reset tokens`** — checks reset-token expiry.
+18. **`verifies an account from a 60-minute signed link without a session and tolerates a repeated verification`** — checks public-ID link behavior and idempotence.
+19. **`rejects an expired signed verification link with the D-012 error envelope`** — checks 403 and request ID.
+20. **`rejects a verification link with an invalid email hash`** — checks the account remains unverified.
+21. **`resends verification only for eligible accounts and is idempotent for verified accounts`** — checks neutral response and notification behavior.
+22. **`limits verification resend to three requests per account`** — checks the internal-account limit.
+23. **`limits verification resend to five requests per ip across different emails`** — checks the independent per-IP limit.
+
+No live email service is called; notifications are faked.
+
+## Validation performed
+
+All required application checks ran inside the Docker `app` service.
+
+| Command or check | Result |
+| --- | --- |
+| `docker compose exec app vendor/bin/pest` | Passed: 35 tests, 206 assertions, including all 23 T4 tests. |
+| Pint on the explicit changed PHP file paths | Passed; the changed PHP files were formatted in batches. |
+| `docker compose exec app php -d memory_limit=512M vendor/bin/phpstan analyse` | Passed: no errors. |
+| `git diff --check` | Passed. |
+| App health and migration status after switching session storage | Passed: app healthy, `/up` returned HTTP 200, and all three T4 migrations reported `Ran`. |
+
+## Not tested
+
+- Real SMTP delivery and a complete browser/Next.js session flow across production subdomains were not exercised; tests fake notifications and use Laravel feature requests.
+- Production cookie configuration depends on deployment values: set `DASHBOARD_URL` to the actual dashboard origin and `SESSION_DOMAIN` to the shared parent domain when the dashboard and API use different subdomains.
+- No live payment provider, MFA, CAPTCHA, breached-password service, or email-change flow is part of T4.
+
+## Pseudocode walkthrough
+
+```text
+Validate and normalize the JSON request; apply the route's independent rate-limit keys.
+On registration, return the neutral response for a duplicate or transactionally create the user and first merchant.
+For a new account, send a signed verification notification after the transaction commits.
+On login, check credentials, disabled_at, and email verification; return one generic 401 on any failure.
+On successful login, authenticate through the web session guard and regenerate the session ID.
+On logout, clear the authentication state, invalidate the session, and regenerate its CSRF token.
+For password reset, consume the 60-minute token, update the password, and delete every session row for the user.
+For verification, check signature and email hash, then mark the account verified only if it is not already verified.
+Render D-012 errors and attach X-Request-Id to responses, including rate-limit responses.
 ```
