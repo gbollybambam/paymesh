@@ -3,16 +3,22 @@
 declare(strict_types=1);
 
 use App\Auth\DashboardVerifyEmail;
+use App\Jobs\Dashboard\SendDashboardVerificationEmail;
 use App\Models\User;
 use Illuminate\Auth\Notifications\ResetPassword;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Response;
 use Illuminate\Notifications\Messages\MailMessage;
+use Illuminate\Queue\Connectors\ConnectorInterface;
+use Illuminate\Queue\SyncQueue;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Password;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\URL;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
@@ -56,9 +62,10 @@ it('allows credentialed dashboard-origin requests and exposes the request id', f
         ->assertHeader('Access-Control-Expose-Headers', 'X-Request-Id');
 });
 
-it('registers a merchant and user together with public ids and sends verification', function (): void {
+it('registers a merchant and user together and stages verification without inline mail', function (): void {
     /** @var TestCase $this */
     Notification::fake();
+    Bus::fake();
 
     $response = $this->postJson('/v1/dashboard/auth/register', [
         'name' => 'A Merchant',
@@ -72,20 +79,25 @@ it('registers a merchant and user together with public ids and sends verificatio
         ->assertExactJson(['message' => 'If the email can be registered, check your inbox for next steps.']);
 
     $user = User::query()->where('email', 'owner@example.test')->firstOrFail();
+    $outboxRow = DB::table('email_outbox')->where('user_id', $user->id)->first();
+
+    if ($outboxRow === null) {
+        $this->fail('The verification email was not staged.');
+    }
 
     expect($user->public_id)->toStartWith('usr_')
         ->and($user->email_verified_at)->toBeNull()
         ->and(DB::table('merchants')->where('user_id', $user->id)->count())->toBe(1)
-        ->and(DB::table('merchants')->where('user_id', $user->id)->value('public_id'))->toStartWith('mrc_');
+        ->and(DB::table('merchants')->where('user_id', $user->id)->value('public_id'))->toStartWith('mrc_')
+        ->and($outboxRow->idempotency_key)->toBe('verify_email:'.$user->id)
+        ->and($outboxRow->job_type)->toBe('dashboard.verify_email')
+        ->and(json_decode($outboxRow->payload, true, 512, JSON_THROW_ON_ERROR))
+        ->toBe(['user_public_id' => $user->public_id])
+        ->and($outboxRow->dispatched_at)->toBeNull()
+        ->and($outboxRow->sent_at)->toBeNull();
 
-    Notification::assertSentTo($user, DashboardVerifyEmail::class);
-    $verificationMail = (new DashboardVerifyEmail)->toMail($user);
-
-    if (! $verificationMail instanceof MailMessage) {
-        $this->fail('The verification notification did not return a mail message.');
-    }
-
-    expect($verificationMail->actionUrl)->toContain('/'.$user->public_id.'/'.sha1($user->email));
+    Notification::assertNothingSent();
+    Bus::assertNothingDispatched();
 
     $response->assertHeader('X-Request-Id');
 });
@@ -110,7 +122,8 @@ it('returns the same neutral response for duplicate registration without creatin
     $second->assertOk()->assertExactJson($first->json());
 
     expect(User::query()->where('email', $payload['email'])->count())->toBe(1)
-        ->and(DB::table('merchants')->count())->toBe(1);
+        ->and(DB::table('merchants')->count())->toBe(1)
+        ->and(DB::table('email_outbox')->count())->toBe(1);
 });
 
 it('rejects passwords outside the length policy without creating an account', function (): void {
@@ -171,6 +184,7 @@ it('rejects registration passwords longer than 128 characters without truncating
 
 it('limits registration to five attempts per ip with the D-012 rate limit error', function (): void {
     /** @var TestCase $this */
+    config(['cache.default' => 'array']);
     Notification::fake();
 
     for ($attempt = 1; $attempt <= 5; $attempt++) {
@@ -272,6 +286,7 @@ it('uses the same generic login error for unknown, disabled, unverified, and wro
 
 it('limits login to five attempts per normalized email and ip', function (): void {
     /** @var TestCase $this */
+    config(['cache.default' => 'array']);
     for ($attempt = 1; $attempt <= 5; $attempt++) {
         $this->postJson('/v1/dashboard/auth/login', [
             'email' => 'limited-login@example.test',
@@ -345,6 +360,7 @@ it('returns the same neutral forgot-password response for existing and unknown e
 
 it('limits forgot-password requests to three per email', function (): void {
     /** @var TestCase $this */
+    config(['cache.default' => 'array']);
     Notification::fake();
     $email = 'forgot-limited-'.Str::uuid().'@example.test';
     $user = User::factory()->create([
@@ -367,6 +383,7 @@ it('limits forgot-password requests to three per email', function (): void {
 
 it('limits forgot-password requests to five per ip across different emails', function (): void {
     /** @var TestCase $this */
+    config(['cache.default' => 'array']);
     $this->withServerVariables([
         'REMOTE_ADDR' => sprintf('10.%d.%d.%d', random_int(1, 254), random_int(1, 254), random_int(1, 254)),
     ]);
@@ -389,6 +406,7 @@ it('limits forgot-password requests to five per ip across different emails', fun
 
 it('keeps forgot-password usable when login attempts are rate limited', function (): void {
     /** @var TestCase $this */
+    config(['cache.default' => 'array']);
     $email = 'independent-reset-'.Str::uuid().'@example.test';
 
     for ($attempt = 1; $attempt <= 5; $attempt++) {
@@ -587,6 +605,7 @@ it('resends verification only for eligible accounts and is idempotent for verifi
 
 it('limits verification resend to three requests per account', function (): void {
     /** @var TestCase $this */
+    config(['cache.default' => 'array']);
     Notification::fake();
     $user = User::factory()->create([
         'name' => 'Owner',
@@ -616,6 +635,7 @@ it('limits verification resend to three requests per account', function (): void
 
 it('limits verification resend to five requests per ip across different emails', function (): void {
     /** @var TestCase $this */
+    config(['cache.default' => 'array']);
     $this->withServerVariables([
         'REMOTE_ADDR' => sprintf('10.%d.%d.%d', random_int(1, 254), random_int(1, 254), random_int(1, 254)),
     ]);
@@ -634,4 +654,380 @@ it('limits verification resend to five requests per ip across different emails',
     $response->assertTooManyRequests()
         ->assertJsonPath('error.code', 'rate_limit_exceeded')
         ->assertHeader('X-Request-Id');
+});
+
+it('rolls back signup records when staging the verification email fails', function (): void {
+    /** @var TestCase $this */
+    DB::statement('ALTER TABLE email_outbox ADD CONSTRAINT email_outbox_test_reject CHECK (false)');
+    Notification::fake();
+    $email = 'outbox-failure-'.Str::uuid().'@example.test';
+
+    $response = $this->postJson('/v1/dashboard/auth/register', [
+        'name' => 'Owner',
+        'merchant_name' => 'Owner Ltd',
+        'email' => $email,
+        'password' => 'a long password with unicode é',
+    ]);
+
+    /** @var TestResponse<Response> $response */
+    $response->assertInternalServerError();
+
+    expect(User::query()->where('email', $email)->exists())->toBeFalse()
+        ->and(DB::table('merchants')->count())->toBe(0)
+        ->and(DB::table('email_outbox')->count())->toBe(0);
+
+    Notification::assertNothingSent();
+});
+
+it('dispatches pending verification outbox rows to redis before marking them dispatched', function (): void {
+    /** @var TestCase $this */
+    config(['cache.default' => 'array']);
+    Bus::fake();
+    $user = User::factory()->create([
+        'name' => 'Owner',
+        'email' => 'outbox-dispatch@example.test',
+        'email_verified_at' => null,
+    ]);
+    $idempotencyKey = 'verify_email:'.$user->id;
+    $payload = ['user_public_id' => $user->public_id];
+    $outboxId = DB::table('email_outbox')->insertGetId([
+        'idempotency_key' => $idempotencyKey,
+        'job_type' => 'dashboard.verify_email',
+        'user_id' => $user->id,
+        'payload' => json_encode($payload, JSON_THROW_ON_ERROR),
+        'attempts' => 0,
+        'locked_until' => null,
+        'dispatched_at' => null,
+        'sent_at' => null,
+        'failed_at' => null,
+        'last_error' => null,
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+
+    expect(Artisan::call('dashboard:drain-staged-jobs'))->toBe(0);
+
+    $outboxRow = DB::table('email_outbox')->where('id', $outboxId)->first();
+
+    if ($outboxRow === null) {
+        $this->fail('The staged verification email row was not retained.');
+    }
+
+    expect($outboxRow->dispatched_at)->not->toBeNull()
+        ->and($outboxRow->locked_until)->toBeNull()
+        ->and($outboxRow->attempts)->toBe(0);
+
+    Bus::assertDispatched(
+        SendDashboardVerificationEmail::class,
+        fn (SendDashboardVerificationEmail $job): bool => $job->userId === $user->id
+            && $job->idempotencyKey === $idempotencyKey
+            && $job->payload === $payload
+            && $job->connection === 'redis',
+    );
+});
+
+it('does not dispatch an outbox row again after the first successful push', function (): void {
+    /** @var TestCase $this */
+    config(['cache.default' => 'array']);
+    Bus::fake();
+    $user = User::factory()->create([
+        'name' => 'Owner',
+        'email' => 'outbox-repeat@example.test',
+        'email_verified_at' => null,
+    ]);
+    DB::table('email_outbox')->insert([
+        'idempotency_key' => 'verify_email:'.$user->id,
+        'job_type' => 'dashboard.verify_email',
+        'user_id' => $user->id,
+        'payload' => json_encode(['user_public_id' => $user->public_id], JSON_THROW_ON_ERROR),
+        'attempts' => 0,
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+
+    expect(Artisan::call('dashboard:drain-staged-jobs'))->toBe(0)
+        ->and(Artisan::call('dashboard:drain-staged-jobs'))->toBe(0);
+
+    Bus::assertDispatchedTimes(SendDashboardVerificationEmail::class, 1);
+});
+
+it('does not claim a row locked by another drainer and recovers it after release', function (): void {
+    /** @var TestCase $this */
+    config(['cache.default' => 'array']);
+    Bus::fake();
+    $defaultConnection = (string) config('database.default');
+    $connection = config('database.connections.'.config('database.default'));
+    config([
+        'database.connections.outbox_lock_holder' => $connection,
+        'database.connections.outbox_lock_drainer' => $connection,
+    ]);
+    DB::purge('outbox_lock_holder');
+    DB::purge('outbox_lock_drainer');
+
+    $holder = DB::connection('outbox_lock_holder');
+    $userIds = [];
+    $outboxIds = [];
+    $now = now();
+
+    try {
+        foreach (['locked', 'available'] as $suffix) {
+            $userIds[] = $holder->table('users')->insertGetId([
+                'public_id' => 'usr_'.Str::random(32),
+                'name' => 'Owner',
+                'email' => "outbox-{$suffix}-".Str::uuid().'@example.test',
+                'password' => Hash::make('a long password'),
+                'created_at' => $now,
+                'updated_at' => $now,
+            ]);
+        }
+
+        foreach ($userIds as $userId) {
+            $outboxIds[] = $holder->table('email_outbox')->insertGetId([
+                'idempotency_key' => 'verify_email:'.$userId,
+                'job_type' => 'dashboard.verify_email',
+                'user_id' => $userId,
+                'payload' => json_encode(['user_public_id' => 'usr_'.Str::random(32)], JSON_THROW_ON_ERROR),
+                'attempts' => 0,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ]);
+        }
+
+        $holder->beginTransaction();
+        $holder->table('email_outbox')->where('id', $outboxIds[0])->lockForUpdate()->first();
+        config(['database.default' => 'outbox_lock_drainer']);
+
+        expect(Artisan::call('dashboard:drain-staged-jobs'))->toBe(0);
+
+        expect($holder->table('email_outbox')->where('id', $outboxIds[0])->value('dispatched_at'))->toBeNull()
+            ->and($holder->table('email_outbox')->where('id', $outboxIds[1])->value('dispatched_at'))->not->toBeNull();
+
+        $holder->commit();
+        expect(Artisan::call('dashboard:drain-staged-jobs'))->toBe(0);
+
+        expect($holder->table('email_outbox')->where('id', $outboxIds[0])->value('dispatched_at'))->not->toBeNull();
+    } finally {
+        if ($holder->transactionLevel() > 0) {
+            $holder->rollBack();
+        }
+
+        config(['database.default' => $defaultConnection]);
+        DB::purge('outbox_lock_drainer');
+        $holder->table('email_outbox')->whereIn('id', $outboxIds)->delete();
+        $holder->table('users')->whereIn('id', $userIds)->delete();
+        DB::purge('outbox_lock_holder');
+    }
+
+    Bus::assertDispatchedTimes(SendDashboardVerificationEmail::class, 2);
+});
+
+it('increments outbox attempts on queue push failures and marks the fifth failure terminal', function (): void {
+    /** @var TestCase $this */
+    config(['cache.default' => 'array']);
+    $user = User::factory()->create([
+        'name' => 'Owner',
+        'email' => 'outbox-push-failure@example.test',
+        'email_verified_at' => null,
+    ]);
+    $outboxId = DB::table('email_outbox')->insertGetId([
+        'idempotency_key' => 'verify_email:'.$user->id,
+        'job_type' => 'dashboard.verify_email',
+        'user_id' => $user->id,
+        'payload' => json_encode(['user_public_id' => $user->public_id], JSON_THROW_ON_ERROR),
+        'attempts' => 0,
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+
+    Queue::extend('dashboard-test-failing', static function (): ConnectorInterface {
+        return new class implements ConnectorInterface
+        {
+            /**
+             * @param  array<string, mixed>  $config
+             */
+            public function connect(array $config): SyncQueue
+            {
+                return new class extends SyncQueue
+                {
+                    public function push($job, $data = '', $queue = null)
+                    {
+                        throw new RuntimeException('Redis queue unavailable');
+                    }
+                };
+            }
+        };
+    });
+    config(['queue.connections.redis.driver' => 'dashboard-test-failing']);
+
+    for ($attempt = 1; $attempt <= 5; $attempt++) {
+        expect(Artisan::call('dashboard:drain-staged-jobs'))->toBe(1);
+        $outboxRow = DB::table('email_outbox')->where('id', $outboxId)->first();
+
+        if ($outboxRow === null) {
+            $this->fail('The staged verification email row was not retained.');
+        }
+
+        expect($outboxRow->attempts)->toBe($attempt)
+            ->and($outboxRow->locked_until)->toBeNull()
+            ->and($outboxRow->dispatched_at)->toBeNull()
+            ->and($outboxRow->last_error)->toContain('Redis queue unavailable');
+
+        if ($attempt < 5) {
+            expect($outboxRow->failed_at)->toBeNull();
+        } else {
+            expect($outboxRow->failed_at)->not->toBeNull();
+        }
+    }
+});
+
+it('reclaims an expired outbox lease', function (): void {
+    /** @var TestCase $this */
+    config(['cache.default' => 'array']);
+    Bus::fake();
+    $user = User::factory()->create([
+        'name' => 'Owner',
+        'email' => 'outbox-expired-lease@example.test',
+        'email_verified_at' => null,
+    ]);
+    $outboxId = DB::table('email_outbox')->insertGetId([
+        'idempotency_key' => 'verify_email:'.$user->id,
+        'job_type' => 'dashboard.verify_email',
+        'user_id' => $user->id,
+        'payload' => json_encode(['user_public_id' => $user->public_id], JSON_THROW_ON_ERROR),
+        'attempts' => 0,
+        'locked_until' => now()->subMinute(),
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+
+    expect(Artisan::call('dashboard:drain-staged-jobs'))->toBe(0);
+
+    $outboxRow = DB::table('email_outbox')->where('id', $outboxId)->first();
+
+    if ($outboxRow === null) {
+        $this->fail('The staged verification email row was not retained.');
+    }
+
+    expect($outboxRow->dispatched_at)->not->toBeNull();
+    Bus::assertDispatched(SendDashboardVerificationEmail::class);
+});
+
+it('sends an eligible verification email once and marks the outbox row sent', function (): void {
+    /** @var TestCase $this */
+    Notification::fake();
+    $user = User::factory()->create([
+        'name' => 'Owner',
+        'email' => 'outbox-send@example.test',
+        'email_verified_at' => null,
+        'disabled_at' => null,
+    ]);
+    $idempotencyKey = 'verify_email:'.$user->id;
+    DB::table('email_outbox')->insert([
+        'idempotency_key' => $idempotencyKey,
+        'job_type' => 'dashboard.verify_email',
+        'user_id' => $user->id,
+        'payload' => json_encode(['user_public_id' => $user->public_id], JSON_THROW_ON_ERROR),
+        'attempts' => 0,
+        'dispatched_at' => now(),
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+
+    $job = new SendDashboardVerificationEmail($user->id, $idempotencyKey, [
+        'user_public_id' => $user->public_id,
+    ]);
+    $job->handle();
+    $job->handle();
+
+    Notification::assertSentTo($user, DashboardVerifyEmail::class);
+    expect(DB::table('email_outbox')->where('idempotency_key', $idempotencyKey)->value('sent_at'))
+        ->not->toBeNull()
+        ->and(Notification::sent($user, DashboardVerifyEmail::class))->toHaveCount(1);
+});
+
+it('skips verification jobs for missing, disabled, or already-verified users', function (): void {
+    /** @var TestCase $this */
+    Notification::fake();
+    $disabled = User::factory()->create([
+        'email' => 'outbox-disabled@example.test',
+        'disabled_at' => now(),
+        'email_verified_at' => null,
+    ]);
+    $verified = User::factory()->create([
+        'email' => 'outbox-verified@example.test',
+        'disabled_at' => null,
+        'email_verified_at' => now(),
+    ]);
+    /** @var list<array{0: User, 1: string}> $userCases */
+    $userCases = [
+        [$disabled, 'verify_email:'.$disabled->id],
+        [$verified, 'verify_email:'.$verified->id],
+    ];
+
+    foreach ($userCases as [$user, $idempotencyKey]) {
+        DB::table('email_outbox')->insert([
+            'idempotency_key' => $idempotencyKey,
+            'job_type' => 'dashboard.verify_email',
+            'user_id' => $user->id,
+            'payload' => json_encode(['user_public_id' => $user->public_id], JSON_THROW_ON_ERROR),
+            'attempts' => 0,
+            'dispatched_at' => now(),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        (new SendDashboardVerificationEmail(
+            $user->id,
+            $idempotencyKey,
+            ['user_public_id' => $user->public_id],
+        ))->handle();
+    }
+
+    (new SendDashboardVerificationEmail(0, 'verify_email:missing-user', [
+        'user_public_id' => 'usr_missing',
+    ]))->handle();
+
+    Notification::assertNothingSent();
+    expect(DB::table('email_outbox')->where('idempotency_key', 'verify_email:'.$disabled->id)->value('sent_at'))
+        ->toBeNull()
+        ->and(DB::table('email_outbox')->where('idempotency_key', 'verify_email:'.$verified->id)->value('sent_at'))
+        ->toBeNull();
+});
+
+it('rate limits reset-password by normalized email and ip with the D-012 response headers', function (): void {
+    /** @var TestCase $this */
+    config(['cache.default' => 'array']);
+    config(['cors.allowed_origins' => ['http://dashboard.example.test']]);
+
+    for ($attempt = 1; $attempt <= 5; $attempt++) {
+        $email = $attempt === 1
+            ? 'Reset-Limited@example.test'
+            : ' reset-limited@example.test ';
+        $this->withHeader('Origin', 'http://dashboard.example.test')
+            ->postJson('/v1/dashboard/auth/reset-password', [
+                'email' => $email,
+                'token' => 'invalid-token',
+                'password' => 'a new long password with é',
+            ])->assertUnprocessable();
+    }
+
+    $response = $this->withHeader('Origin', 'http://dashboard.example.test')
+        ->postJson('/v1/dashboard/auth/reset-password', [
+            'email' => 'RESET-LIMITED@example.test',
+            'token' => 'invalid-token',
+            'password' => 'a new long password with é',
+        ]);
+
+    /** @var TestResponse<Response> $response */
+    $response->assertTooManyRequests()
+        ->assertExactJson([
+            'error' => [
+                'type' => 'rate_limit_error',
+                'code' => 'rate_limit_exceeded',
+                'message' => 'Too many requests. Please try again later.',
+                'param' => null,
+            ],
+        ])
+        ->assertHeader('X-Request-Id')
+        ->assertHeader('Access-Control-Expose-Headers', 'X-Request-Id');
 });

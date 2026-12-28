@@ -349,7 +349,7 @@ MFA, CAPTCHA, zxcvbn-ts, email-change, and external breached-password checks rem
 | Login privacy | Identical generic 401 for unknown, disabled, unverified, or wrong-password accounts | Disabled accounts use nullable `users.disabled_at`; the error is `authentication_error` / `authentication_required`. |
 | Password reset | Laravel password broker, 60-minute expiry, single use | The email link targets `{DASHBOARD_URL}/reset-password`; a successful reset changes the password and revokes all database-backed sessions. |
 | Email verification | Signed link expires after 60 minutes | The link contains the user's public ID and email hash. Verification and resend are idempotent for already-verified accounts. |
-| Rate limits | Independent limits with prefixed keys | Login: 5/min per normalized email+IP; register: 5/min per IP; forgot-password: 3/min per email and 5/min per IP; verification resend: 3/min per internal account ID and 5/min per IP. Forgot-password limits are independent from login throttling. |
+| Rate limits | Independent limits with prefixed keys | Login: 5/min per normalized email+IP; register: 5/min per IP; forgot-password: 3/min per email and 5/min per IP; reset-password: 5/min per normalized email+IP; verification resend: 3/min per internal account ID and 5/min per IP. Forgot-password limits are independent from login throttling. Reset-password is the sole T4 addition; the other limiter definitions remain unchanged. |
 | Error handling | D-012 envelope for throttles and invalid signatures | Throttles return 429 `rate_limit_error` / `rate_limit_exceeded`; invalid or expired signed verification links return the canonical 403 permission error. |
 
 These are the confirmed T4 behaviors. They do not change the separate payment-domain decisions in `research/DECISIONS.md`.
@@ -369,12 +369,16 @@ These are the confirmed T4 behaviors. They do not change the separate payment-do
 - `backend/bootstrap/app.php` enables Sanctum's stateful API middleware and maps throttles and invalid signatures through the D-012 renderer. The global request-ID middleware continues to add `X-Request-Id`.
 - `backend/config/sanctum.php` includes the configured dashboard host among stateful domains. `backend/config/cors.php` permits credentialed requests only from the dashboard origin and exposes `X-Request-Id`.
 - `backend/app/Http/Requests/Dashboard/` contains request validation; dashboard auth services own the registration transaction, credential checks, reset operation, verification, and session revocation.
+- `POST /v1/dashboard/auth/reset-password` uses the new `dashboard-reset-password` limiter: 5/minute for `sha256(mb_strtolower(trim(email))) + IP`. Its 429 response uses the D-012 rate-limit envelope and includes the request ID.
 
 ### Persistence, configuration, and notifications
 
-- Migrations create `users`, `merchants`, `password_reset_tokens`, and database-backed `sessions`. Users have unique public IDs and email addresses, nullable `disabled_at` and `email_verified_at`; merchants have unique `mrc_` public IDs and a `user_id` foreign key.
+- Migrations create `users`, `merchants`, `password_reset_tokens`, database-backed `sessions`, and a separate PostgreSQL `email_outbox` (payment webhooks continue to use the D-008 `outbox_events` design). The email outbox stores a unique `verify_email:{user_id}` key, `dashboard.verify_email` job type, `user_id`, JSONB `user_public_id` snapshot, attempts and lease fields, dispatch/send/failure timestamps, and the last push error. Its user FK restricts deletion to retain audit rows; a partial `(locked_until, id)` index covers pending claims.
+- Registration inserts the pending email-outbox row inside the same transaction as the user and first merchant; no mail or Redis operation runs in that transaction. Duplicate-email registrations do not insert an outbox row.
+- `php artisan dashboard:drain-staged-jobs` claims at most 25 rows using `FOR UPDATE SKIP LOCKED`, with a five-minute lease, then releases the transaction before dispatching to Redis. It marks successful queue pushes as dispatched; failed pushes increment attempts, clear the lease, preserve `last_error`, and set `failed_at` at five attempts. It continues the batch and exits non-zero if any push fails.
+- `SendDashboardVerificationEmail` is a unique queued job with a five-minute uniqueness lease, five attempts, and backoff `[10, 30, 60, 120, 300]` seconds. It skips missing, disabled, or verified users and persists `sent_at` after successful notification delivery. The job uses the outbox idempotency key and does not hard-delete rows.
 - `User` and `Merchant` models expose their relationship and casts; factories support database-backed feature tests.
-- `DashboardVerifyEmail` builds a signed URL using the public user ID. Password-reset emails use the configured dashboard URL.
+- `DashboardVerifyEmail` builds a signed URL using the public user ID. It is now sent by the queued job rather than inline during registration. Password-reset emails use the configured dashboard URL.
 - `backend/config/hashing.php` selects Argon2id. `backend/config/auth.php` sets 60-minute reset and verification expiry; the custom request limiters own forgot-password throttling.
 - `backend/.env.example` and the local ignored `backend/.env` select the database session driver. `backend/config/app.php` reads `DASHBOARD_URL`, defaulting to `APP_URL` when unset.
 - `laravel/sanctum` v4.5.0 is locked in Composer.
@@ -395,11 +399,11 @@ Validation errors and authentication failures use the established D-012 error en
 
 ## Test coverage added
 
-`backend/tests/Feature/DashboardAuthTest.php` contains 23 feature tests:
+`backend/tests/Feature/DashboardAuthTest.php` contains 32 feature tests:
 
 1. **`allows credentialed dashboard-origin requests and exposes the request id`** — checks credentialed CORS preflight and request-ID exposure.
-2. **`registers a merchant and user together with public ids and sends verification`** — checks the first merchant, `usr_`/`mrc_` IDs, verification notification, and the public-ID link.
-3. **`returns the same neutral response for duplicate registration without creating another merchant`** — checks response equality and no duplicate records.
+2. **`registers a merchant and user together and stages verification without inline mail`** — checks the first merchant, public IDs, deterministic outbox key/payload, and absence of inline mail or queue dispatch.
+3. **`returns the same neutral response for duplicate registration without creating another merchant`** — checks response equality and no duplicate user, merchant, or outbox row.
 4. **`rejects passwords outside the length policy without creating an account`** — checks the 15-character minimum and D-012 validation error.
 5. **`accepts a 128-character unicode password longer than 72 bytes`** — checks the maximum accepted length and Argon2id hash.
 6. **`rejects registration passwords longer than 128 characters without truncating them`** — checks rejection of 129 characters.
@@ -420,6 +424,15 @@ Validation errors and authentication failures use the established D-012 error en
 21. **`resends verification only for eligible accounts and is idempotent for verified accounts`** — checks neutral response and notification behavior.
 22. **`limits verification resend to three requests per account`** — checks the internal-account limit.
 23. **`limits verification resend to five requests per ip across different emails`** — checks the independent per-IP limit.
+24. **`rolls back signup records when staging the verification email fails`** — checks user, merchant, and outbox writes share one transaction.
+25. **`dispatches pending verification outbox rows to redis before marking them dispatched`** — checks the queued job's key/payload/connection and successful dispatch state.
+26. **`does not dispatch an outbox row again after the first successful push`** — checks drainer reruns do not duplicate queue pushes.
+27. **`does not claim a row locked by another drainer and recovers it after release`** — checks PostgreSQL `SKIP LOCKED` behavior across connections.
+28. **`increments outbox attempts on queue push failures and marks the fifth failure terminal`** — checks attempt count, lease cleanup, error storage, terminal state, and non-zero command status.
+29. **`reclaims an expired outbox lease`** — checks recovery after a runner stops before dispatch.
+30. **`sends an eligible verification email once and marks the outbox row sent`** — checks the durable sent marker suppresses a repeated job after success.
+31. **`skips verification jobs for missing, disabled, or already-verified users`** — checks state guards avoid mail.
+32. **`rate limits reset-password by normalized email and ip with the D-012 response headers`** — checks the sixth request gets the D-012 429 and the request ID is exposed to the dashboard origin.
 
 No live email service is called; notifications are faked.
 
@@ -429,28 +442,43 @@ All required application checks ran inside the Docker `app` service.
 
 | Command or check | Result |
 | --- | --- |
-| `docker compose exec app vendor/bin/pest` | Passed: 35 tests, 206 assertions, including all 23 T4 tests. |
-| Pint on the explicit changed PHP file paths | Passed; the changed PHP files were formatted in batches. |
+| `docker compose exec app vendor/bin/pest` | Passed: 44 tests, 280 assertions, including all 32 T4 tests. |
+| Pint on all eight touched PHP files via the Docker `app` service | Passed. |
 | `docker compose exec app php -d memory_limit=512M vendor/bin/phpstan analyse` | Passed: no errors. |
 | `git diff --check` | Passed. |
-| App health and migration status after switching session storage | Passed: app healthy, `/up` returned HTTP 200, and all three T4 migrations reported `Ran`. |
+| PostgreSQL/Redis connectivity and `/up` health feature tests | Passed. |
 
 ## Not tested
 
 - Real SMTP delivery and a complete browser/Next.js session flow across production subdomains were not exercised; tests fake notifications and use Laravel feature requests.
+- At-least-once email delivery cannot eliminate the SMTP-accepted/`sent_at`-not-yet-committed crash window; a retry in that window may send a duplicate. This is the chosen trade-off without an idempotent mail provider.
+- No scheduler was added for the drainer command; deployment must invoke it periodically. DLQ/failed-job alerting and full Redis/PostgreSQL cross-store reconciliation remain operational follow-ups.
 - Production cookie configuration depends on deployment values: set `DASHBOARD_URL` to the actual dashboard origin and `SESSION_DOMAIN` to the shared parent domain when the dashboard and API use different subdomains.
 - No live payment provider, MFA, CAPTCHA, breached-password service, or email-change flow is part of T4.
+
+## Deferred rate-limiting hardening
+
+The current Laravel `RateLimiter::for()` definitions are retained for T4; `dashboard-reset-password` is the sole addition in this change. The following broader hardening is deferred and is not implemented here:
+
+1. **Edge/WAF layer:** Evaluate Cloudflare or reverse-proxy rules and ASN/bot challenges; verify `TrustedProxies` so untrusted `X-Forwarded-For` values cannot spoof the client IP.
+2. **Algorithm and store:** Compare Redis-backed token bucket, sliding-window, and GCRA approaches against fixed-window boundary bursts and concurrency races.
+3. **Multi-dimensional and failure-aware rules:** Consider per-IP velocity caps, progressive backoff/lockouts for repeated 401s, and unified `mb_strtolower` normalization across all limiters and FormRequests.
+4. **Abuse telemetry and trade-offs:** Consider logging 429s by route, bucket, and hashed key; weigh per-email forgot-password caps against inbox-noise and denial-of-service risk.
+
+Future verification gate: add tests for spoofed headers when untrusted, distributed email stuffing, normalization parity, and D-012 429 responses with `X-Request-Id`.
 
 ## Pseudocode walkthrough
 
 ```text
 Validate and normalize the JSON request; apply the route's independent rate-limit keys.
-On registration, return the neutral response for a duplicate or transactionally create the user and first merchant.
-For a new account, send a signed verification notification after the transaction commits.
+On registration, return the neutral response for a duplicate or transactionally create the user, first merchant, and pending email-outbox row.
+The drainer claims a batch with a five-minute lease using FOR UPDATE SKIP LOCKED, then commits before pushing jobs to Redis.
+On a queue-push failure, release the lease, persist the error and attempt count, and mark terminal failure after five attempts.
+The queued verification job rechecks the outbox and user, skips ineligible accounts, sends eligible mail, and records sent_at.
 On login, check credentials, disabled_at, and email verification; return one generic 401 on any failure.
 On successful login, authenticate through the web session guard and regenerate the session ID.
 On logout, clear the authentication state, invalidate the session, and regenerate its CSRF token.
 For password reset, consume the 60-minute token, update the password, and delete every session row for the user.
 For verification, check signature and email hash, then mark the account verified only if it is not already verified.
-Render D-012 errors and attach X-Request-Id to responses, including rate-limit responses.
+Apply reset-password's five-per-minute normalized-email+IP limiter; render D-012 errors and attach X-Request-Id, including throttles.
 ```

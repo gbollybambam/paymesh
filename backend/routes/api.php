@@ -16,6 +16,7 @@ Route::prefix('dashboard/auth')->name('dashboard.auth.')->group(function (): voi
         ->middleware('throttle:dashboard-forgot-password')
         ->name('forgot-password');
     Route::post('/reset-password', [AuthController::class, 'resetPassword'])
+        ->middleware('throttle:dashboard-reset-password')
         ->name('reset-password');
     Route::post('/email/verification-notification', [AuthController::class, 'resendVerification'])
         ->middleware('throttle:dashboard-verification-resend')

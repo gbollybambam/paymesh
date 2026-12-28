@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers\Dashboard;
 
-use App\Auth\DashboardVerifyEmail;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Dashboard\EmailRequest;
 use App\Http\Requests\Dashboard\LoginRequest;
@@ -19,8 +18,7 @@ class AuthController extends Controller
 {
     public function register(RegisterRequest $request, RegisterMerchantAccount $registration): JsonResponse
     {
-        $user = $registration->register($request->registrationData());
-        $user?->notify(new DashboardVerifyEmail);
+        $registration->register($request->registrationData());
 
         return response()->json([
             'message' => 'If the email can be registered, check your inbox for next steps.',

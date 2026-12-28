@@ -34,6 +34,19 @@ class RegisterMerchantAccount
                     'name' => $data['merchant_name'],
                 ]);
 
+                DB::table('email_outbox')->insert([
+                    'idempotency_key' => 'verify_email:'.$user->getKey(),
+                    'job_type' => 'dashboard.verify_email',
+                    'user_id' => $user->getKey(),
+                    'payload' => json_encode(
+                        ['user_public_id' => $user->public_id],
+                        JSON_THROW_ON_ERROR,
+                    ),
+                    'attempts' => 0,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+
                 return $user;
             });
         } catch (QueryException $exception) {

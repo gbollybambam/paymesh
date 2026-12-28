@@ -48,6 +48,14 @@ class AppServiceProvider extends ServiceProvider
             ];
         });
 
+        RateLimiter::for('dashboard-reset-password', static function (Request $request): Limit {
+            $email = mb_strtolower(trim((string) $request->input('email')));
+
+            return Limit::perMinute(5)->by(
+                'dashboard-reset-password:'.hash('sha256', $email).':'.$request->ip(),
+            );
+        });
+
         RateLimiter::for('dashboard-verification-resend', static function (Request $request): array {
             $email = Str::lower(trim((string) $request->input('email')));
             $userId = User::query()->where('email', $email)->value('id');
