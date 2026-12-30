@@ -16,6 +16,7 @@ class RequestId
     {
         $requestId = 'req_'.Str::random(32);
 
+        $request->attributes->set('request_id', $requestId);
         Log::info('http.request', ['request_id' => $requestId]);
 
         $response = $next($request);

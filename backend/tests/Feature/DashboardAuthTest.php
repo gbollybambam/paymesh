@@ -87,8 +87,11 @@ it('registers a merchant and user together and stages verification without inlin
 
     expect($user->public_id)->toStartWith('usr_')
         ->and($user->email_verified_at)->toBeNull()
-        ->and(DB::table('merchants')->where('user_id', $user->id)->count())->toBe(1)
-        ->and(DB::table('merchants')->where('user_id', $user->id)->value('public_id'))->toStartWith('mrc_')
+        ->and(DB::table('merchant_user')->where('user_id', $user->id)->count())->toBe(1)
+        ->and(DB::table('merchants')
+            ->join('merchant_user', 'merchant_user.merchant_id', '=', 'merchants.id')
+            ->where('merchant_user.user_id', $user->id)
+            ->value('merchants.public_id'))->toStartWith('mer_')
         ->and($outboxRow->idempotency_key)->toBe('verify_email:'.$user->id)
         ->and($outboxRow->job_type)->toBe('dashboard.verify_email')
         ->and(json_decode($outboxRow->payload, true, 512, JSON_THROW_ON_ERROR))

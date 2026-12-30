@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\Dashboard;
 
+use App\Enums\MerchantRole;
 use App\Models\User;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
@@ -30,9 +31,9 @@ class RegisterMerchantAccount
                 ]);
 
                 $user->merchants()->create([
-                    'public_id' => 'mrc_'.Str::random(32),
+                    'public_id' => 'mer_'.Str::random(32),
                     'name' => $data['merchant_name'],
-                ]);
+                ], ['role' => MerchantRole::Owner->value]);
 
                 DB::table('email_outbox')->insert([
                     'idempotency_key' => 'verify_email:'.$user->getKey(),
