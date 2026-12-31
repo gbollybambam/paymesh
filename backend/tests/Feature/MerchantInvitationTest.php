@@ -491,9 +491,12 @@ it('preserves a truncated delivery error when the job finally fails', function (
     (new SendDashboardInvitationEmail((int) $invitation->getKey(), $key))->failed($exception);
 
     $outbox = DB::table('email_outbox')->where('idempotency_key', $key)->firstOrFail();
+    $payload = json_decode((string) $outbox->payload, true, 512, JSON_THROW_ON_ERROR);
+
     expect(strlen((string) $outbox->last_error))->toBe(1000)
         ->and($outbox->last_error)->toBe(str_repeat('x', 1000))
         ->and($outbox->locked_until)->toBe($lease->toDateTimeString())
+        ->and($payload)->toBe(['invitation_id' => $invitation->getKey()])
         ->and($outbox->failed_at)->not->toBeNull();
 });
 

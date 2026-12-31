@@ -406,10 +406,10 @@ it('rejects whitespace-only merchant team cursors', function (): void {
     $merchant = merchantWithRole($owner, MerchantRole::Owner);
 
     $startingAfter = $this->actingAs($owner)->getJson(
-        '/v1/dashboard/merchants/'.$merchant->public_id.'/team?starting_after=%20%20',
+        '/v1/dashboard/merchants/'.$merchant->public_id.'/team?starting_after=%20%20%20',
     );
     $endingBefore = $this->actingAs($owner)->getJson(
-        '/v1/dashboard/merchants/'.$merchant->public_id.'/team?ending_before=%20%20',
+        '/v1/dashboard/merchants/'.$merchant->public_id.'/team?ending_before=%20%20%20',
     );
     $bothCursors = $this->actingAs($owner)->getJson(
         '/v1/dashboard/merchants/'.$merchant->public_id.'/team?starting_after=cursor-a&ending_before=cursor-b',

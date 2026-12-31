@@ -149,13 +149,32 @@ class SendDashboardInvitationEmail implements ShouldBeUnique, ShouldQueue
 
     public function failed(Throwable $exception): void
     {
-        DB::table('email_outbox')
-            ->where('idempotency_key', $this->idempotencyKey)
-            ->whereNull('sent_at')
-            ->update([
-                'failed_at' => now(),
-                'last_error' => mb_substr($exception->getMessage(), 0, 1000),
-                'updated_at' => now(),
-            ]);
+        DB::transaction(function () use ($exception): void {
+            $outboxRow = DB::table('email_outbox')
+                ->where('idempotency_key', $this->idempotencyKey)
+                ->whereNull('sent_at')
+                ->lockForUpdate()
+                ->first();
+
+            if ($outboxRow === null) {
+                return;
+            }
+
+            $payload = json_decode((string) $outboxRow->payload, true, 512, JSON_THROW_ON_ERROR);
+
+            if (! is_array($payload)) {
+                throw new LogicException('The staged invitation email payload is invalid.');
+            }
+
+            unset($payload['encrypted_token']);
+            DB::table('email_outbox')
+                ->where('id', $outboxRow->id)
+                ->update([
+                    'failed_at' => now(),
+                    'last_error' => mb_substr($exception->getMessage(), 0, 1000),
+                    'payload' => json_encode($payload, JSON_THROW_ON_ERROR),
+                    'updated_at' => now(),
+                ]);
+        });
     }
 }
