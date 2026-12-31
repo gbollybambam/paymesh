@@ -482,3 +482,365 @@ For password reset, consume the 60-minute token, update the password, and delete
 For verification, check signature and email hash, then mark the account verified only if it is not already verified.
 Apply reset-password's five-per-minute normalized-email+IP limiter; render D-012 errors and attach X-Request-Id, including throttles.
 ```
+
+# Week 1 — T5: Merchants, teams, roles, and invitations
+
+## Scope and completion criteria
+
+This note records T5's multi-merchant tenancy, membership, role authorization, team management, ownership transfer, invitation lifecycle, and denial-logging behavior.
+
+T5's requested outcome was:
+
+1. Use a many-to-many membership model for users and merchants, with a fixed role on each membership.
+2. Resolve the active merchant only by its public `mer_...` ID and prevent one merchant member from reading or changing another merchant's data.
+3. Return the same D-012 404 response for a missing merchant and a merchant the authenticated user does not belong to, so tenant existence is not leaked.
+4. Enforce fixed owner, admin, developer, and viewer permissions through explicit Laravel policies rather than controller role conditionals.
+5. Preserve the invariant that a merchant always has at least one owner.
+6. Support create, resend, accept, expire, replay, cross-merchant, and email-mismatch cases for invitations.
+7. Store only invitation-token hashes on invitation records; create/explicit resend generates a token and stores its encrypted value in the outbox for delivery. Worker retries never rotate tokens.
+8. Log authorization and tenant denials centrally with request context and no secret or internal-resource leakage.
+9. Prove cross-tenant isolation and concurrency behavior with Pest tests.
+10. Harden invitation lifecycle conflicts, owner-transfer authorization, team mutation locking, throttling, and cursor/token validation.
+
+T5 does not enable PostgreSQL Row-Level Security. RLS remains a planned defense-in-depth follow-up in `docs/LATER.md`.
+
+## Decisions
+
+| Topic | Decision | Detail |
+| --- | --- | --- |
+| Membership | Option A: many-to-many through `merchant_user` | One `(merchant_id, user_id)` pair represents one membership. A database unique constraint prevents duplicate membership rows. |
+| Membership role | Fixed PHP-backed `MerchantRole` enum | The stored values are `owner`, `admin`, `developer`, and `viewer`. Application comparisons use strict enum or `true`-flagged list comparisons. |
+| Public IDs | Prefixes expose public resources only | Users use `usr_...`, merchants use `mer_...`, and invitations use `inv_...`. Internal bigint IDs are used only for database joins, locks, and session/audit ownership. |
+| Merchant resolution | Route public ID plus membership lookup | `/v1/dashboard/merchants/{merchant}` resolves `{merchant}` as `mer_...`. The resolver requires the authenticated actor to belong to that merchant. |
+| Tenant isolation | Application-level explicit scoping | Merchant-owned queries use `forMerchant($merchant)` or equivalent merchant ID constraints. Non-members receive 404, never 403, through `TenantAccessNotFound`. |
+| Authorization | Explicit Laravel policies | `MerchantPolicy` and `MerchantInvitationPolicy` define literal abilities. `before()` returns `null` so authorization is not bypassed globally or by a magic super-role path. |
+| Owner invariant | At least one owner must remain | Removing or demoting the final owner, or leaving as the final owner, is rejected. Ownership transfer demotes the prior owner to `admin` and promotes the target to `owner`. |
+| Team mutation locking | Database transactions with row locks | Merchant, membership, and invitation state changes lock the relevant rows. Contested transfers and leaves use the merchant or membership as a serialization point. |
+| Invitations | Separate pending and accepted lifecycle | `merchant_invitations` stores normalized email, role, a SHA-256 token hash, inviter, expiry, and acceptance time. A partial unique index permits only one pending invitation per merchant/email. |
+| Invitation expiry | Seven days on create and explicit resend | An explicit resend rotates the token hash and resets expiry to now plus seven days. A worker retry does neither. |
+| Invite delivery | Encrypted token in JSONB outbox payload | The invitation row stores only the SHA-256 hash. The outbox payload stores `invitation_id` and an encrypted token; the worker decrypts only to send, then removes the ciphertext after success or terminal queue failure. |
+| Resend protection | Pending-delivery guard plus 60-second cooldown | Pending delivery returns `invitation_delivery_pending`; after delivery/failure, a resend inside 60 seconds of the latest outbox attempt returns `invitation_resend_cooldown` (`409`). |
+| Outbox idempotency | Versioned key per logical attempt | Create/resend stage `dashboard-invitation:{invitation_id}:v{version}`. `SendDashboardInvitationEmail::uniqueId()` returns that same key so retries deduplicate while explicit resends get a new version. |
+| Acceptance conflicts | Authorize identity/account, then check lifecycle | Matching-email, non-disabled users reach service lifecycle checks. Accepted/expired invitations return `409`; invalid tokens return the tenant-safe `404`. |
+| Ownership transfer | Authorize before transaction; distinguish denial from race | Unauthorized callers, including demoted admins retrying an old transfer, receive `403`. Post-authorization self-transfer, existing-owner target, or concurrent ownership changes return `409`. |
+| Dashboard throttling | Named Redis/cache rate limiters | Each endpoint group has a scoped key and its requested limit; throttled responses use the D-012 rate-limit envelope and retain `Retry-After` and `X-Request-Id`. |
+| Cursor/token validation | Validate at the request boundary | Invitation tokens are capped at 512 characters. Blank cursors are rejected and `starting_after` / `ending_before` remain mutually exclusive. |
+| Mail safety | Never use the `log` mailer for real invitation delivery | The invitation worker refuses `log` mail transport outside testing. Test-only delivery uses Laravel fakes or a custom Symfony test transport. |
+| Error handling | D-012 404 for tenant or resource isolation | Unknown merchants and cross-merchant resources use `resource_missing`; role denials use `permission_denied`; state conflicts use stable `invalid_request_error` codes. |
+| Central denial logging | Structured `access_control.denied` log event | Logs include request ID, actor internal user ID when authenticated, target merchant public ID when known, route/action, and an ISO 8601 UTC timestamp. No token, password, or secret is logged. |
+| Database defense in depth | PostgreSQL RLS deferred | Explicit application scoping is implemented now. RLS is recorded in `docs/LATER.md` for later enabling with forced policies, tenant-context transaction scope, owner/bypass-role review, and pool-state protection. |
+
+These decisions are T5-specific and do not change the separate authentication, payment-domain, or error-envelope decisions already recorded for T1 through T4.
+
+## Role matrix
+
+| Ability | Owner | Admin | Developer | Viewer |
+| --- | --- | --- | --- | --- |
+| View merchant, payments, and logs | Yes | Yes | Yes | Yes |
+| Manage payments | Yes | Yes | No | No |
+| Manage API keys | Yes | Yes | Yes | No |
+| Manage webhooks | Yes | Yes | Yes | No |
+| Manage merchant settings | Yes | Yes | No | No |
+| View team and invite members | Yes | Yes | No | No |
+| Change or remove team roles | Yes | Yes, except owner roles | No | No |
+| Transfer ownership | Yes, only by the current owner | No | No | No |
+| Leave the merchant | Yes, if another owner remains | Yes | Yes | Yes |
+
+The policy code also denies owner promotion/demotion to admins and blocks any admin or lower role from removing an owner. Developers and viewers are explicitly denied team-management abilities.
+
+## Route surface
+
+All dashboard merchant routes require `auth:sanctum` and use `/v1/dashboard/...` because Laravel registers the API routes with the `/v1` prefix.
+
+| Method | Route | Policy/action | Behavior |
+| --- | --- | --- | --- |
+| `GET` | `/v1/dashboard/merchants` | Merchant membership list | Lists only merchants the actor belongs to, ordered with public-ID cursor pagination; uses `dashboard-reads` (60/minute per user). |
+| `GET` | `/v1/dashboard/merchants/{merchant}` | `MerchantPolicy::view` | Resolves the active merchant by public ID; non-members receive 404; uses `dashboard-reads`. |
+| `GET` | `/v1/dashboard/merchants/{merchant}/team` | `TeamPolicy` / merchant team abilities | Lists merchant members for owner/admin actors only; uses `dashboard-reads`. |
+| `DELETE` | `/v1/dashboard/merchants/{merchant}/team/me` | `MerchantPolicy::leave` | Removes the actor unless they are the final owner; uses `dashboard-team-mutations` (20/minute per user/merchant). |
+| `PATCH` | `/v1/dashboard/merchants/{merchant}/team/{user}` | `MerchantPolicy::changeMemberRole` | Changes a non-owner member role; owner promotion/demotion is denied; uses `dashboard-team-mutations`. |
+| `DELETE` | `/v1/dashboard/merchants/{merchant}/team/{user}` | `MerchantPolicy::removeMember` | Removes a member while preserving the last-owner invariant; uses `dashboard-team-mutations`. |
+| `POST` | `/v1/dashboard/merchants/{merchant}/ownership-transfers` | `MerchantPolicy::transferOwnership` | Atomically promotes the target owner and demotes the acting owner to admin; uses `dashboard-ownership-transfer` (5/hour per user/merchant). |
+| `POST` | `/v1/dashboard/merchants/{merchant}/invitations` | `MerchantPolicy::inviteMembers` | Creates a pending normalized-email invitation and stages encrypted delivery; uses `dashboard-invitation-create` (10/hour per user/merchant). |
+| `POST` | `/v1/dashboard/merchants/{merchant}/invitations/{invitation}/resend` | `MerchantInvitationPolicy::resend` | Explicitly rotates the token and expiry if delivery/cooldown guards permit; uses `dashboard-invitation-resend` (3/15 minutes per user/invitation). |
+| `POST` | `/v1/dashboard/merchants/{merchant}/invitations/{invitation}/accept` | `MerchantInvitationPolicy::accept` | Checks identity/account, lifecycle, membership, and token before creating one membership; uses `dashboard-invitation-accept` (10/minute per user/IP). |
+
+Active-merchant resolution starts with `MerchantTenantResolver`, which queries the merchant by public ID and then checks the authenticated user's membership. The resolver returns `TenantAccessNotFound` for unknown and non-member IDs. That exception is rendered as D-012 `404` `resource_missing` and does not reveal whether the public ID exists.
+
+## What was added or changed
+
+### Database schema
+
+`2026_12_29_000001_create_merchant_memberships_and_invitations.php` adds:
+
+- `merchant_user` with internal `merchant_id`, internal `user_id`, string `role`, and timestamps.
+- A unique `(merchant_id, user_id)` membership constraint.
+- A PostgreSQL role check constraint permitting only `owner`, `admin`, `developer`, and `viewer`.
+- `merchant_invitations` with public `inv_...` ID, merchant ID, normalized email, role, nullable unique token hash, inviter user ID, expiry, acceptance time, and timestamps.
+- An invitation-role check constraint permitting only `admin`, `developer`, and `viewer`.
+- A partial unique index ensuring at most one unaccepted invitation per `(merchant_id, email)`.
+- The existing `email_outbox.payload` column is PostgreSQL `JSONB`; T5 queries `payload->invitation_id` for delivery guards, cooldown, and attempt versioning.
+- Idempotent owner backfill for existing merchants.
+- A migration guard that aborts if any merchant has no owner.
+- Removal of the legacy `merchants.user_id` column after successful backfill.
+
+The rollback restores a legacy nullable owner relation, selects one existing owner per merchant, then makes that column non-null and drops the invitation and membership tables.
+
+`BackfillMerchantOwners` inserts each legacy merchant owner with `ON CONFLICT DO NOTHING`, runs twice safely in tests, and verifies every merchant has an owner before the legacy foreign key column is dropped.
+
+### Models and enums
+
+- `App\Enums\MerchantRole` defines the four fixed backed values.
+- `User::merchants()` and `Merchant::users()` expose the many-to-many membership relationship and `merchant_user.role` pivot.
+- `MerchantInvitation` holds the invitation relations and casts role, expiry, and acceptance timestamps.
+- User and merchant public-ID factories use `usr_...` and `mer_...`; invitation public IDs use `inv_...`.
+
+### Policies and services
+
+- `MerchantPolicy` explicitly permits each read, settings, payment, API-key, webhook, team, leave, and ownership ability for the exact roles allowed.
+- `MerchantInvitationPolicy` permits resend only through the existing `inviteMembers` ability and permits accept only for a non-disabled matching-email actor. Lifecycle checks remain in the service so accepted/expired invitations can return the locked `409` semantics.
+- `MerchantTeamController::transferOwnership()` explicitly authorizes `transferOwnership`; `MerchantTeamService` repeats authorization before its transaction and uses post-authorization state checks for true `409` conflicts.
+- `MerchantTeamService` locks the merchant before affected membership rows and checks `assertNotLastOwner()` under that lock for leave and removal.
+- `MerchantInvitationService` locks the merchant and invitation for create, resend, and accept operations; create/resend mint tokens, save hashes, and stage encrypted payloads atomically.
+- The tenant resolver, policy authorization, and service checks repeat membership verification at the start of mutations and after locks are acquired.
+
+No controller contains manual role comparisons or a magical authorization call.
+
+### Ownership and last-owner behavior
+
+Ownership transfer is a single database transaction:
+
+1. The controller and service authorize the actor before starting the transaction.
+2. Lock the merchant row, then lock the current actor and target membership rows.
+3. Require the actor to still be `owner`; a state change after authorization returns `409`.
+4. Require the target to be an existing member and not the actor or an owner.
+5. Demote the current owner to `admin`.
+6. Promote the target to `owner`.
+
+A demoted former owner retry is unauthorized and returns `403 permission_denied`. A caller authorized before a concurrent ownership change receives `409 ownership_transfer_conflict` after the service locks and rechecks the memberships. Removing or demoting an owner is rejected when it would leave no owner; leave and removal lock the merchant before checking the invariant. An owner may leave only while another owner remains.
+
+### Invitation behavior
+
+Creating an invitation:
+
+1. Locks the merchant.
+2. Reauthorizes the actor.
+3. Normalizes and lowercases the email.
+4. Rejects existing merchant members and duplicate pending invites.
+5. Generates the raw token once, persists only its SHA-256 hash on the invitation, and sets a seven-day expiry.
+6. Encrypts the raw token into the JSONB outbox payload alongside `invitation_id`, and inserts the versioned outbox row in the same database transaction.
+
+Resending an invitation:
+
+1. Locks the merchant and invitation and authorizes the resend.
+2. Rejects accepted invitations and addresses that became member addresses.
+3. Rejects an outbox row that is still pending.
+4. Applies the 60-second cooldown from the newest outbox attempt; a blocked resend is a D-012 `409` with code `invitation_resend_cooldown`.
+5. Generates a new token, replacing the hash and resetting expiry to seven days.
+6. Stages a new outbox version containing the encrypted token.
+
+Accepting an invitation:
+
+1. Locks the merchant and invitation.
+2. Authorizes a matching-email, non-disabled authenticated user.
+3. Checks accepted state, expiry, and existing membership before comparing the token.
+4. Returns `409 invitation_already_accepted` or `409 invitation_expired` for lifecycle conflicts; an invalid token returns tenant-safe `404 resource_missing`.
+5. Inserts one `merchant_user` row and marks `accepted_at` in the same transaction. A concurrent violation of the unique `(merchant_id, user_id)` constraint maps to `409 recipient_already_member`.
+
+The invitation worker validates the outbox payload under lock, decrypts the token, releases the transaction, and sends through the Mailable. It never rotates the token or changes `token_hash`; a retry uses the same token. On success it sets `sent_at` and removes `encrypted_token` from the payload. On a transport exception it logs the original exception context and rethrows it for queue retry without changing `locked_until`. The terminal `failed()` callback stores at most 1000 characters of the exception message and removes `encrypted_token` while preserving the drainer lease. `locked_until` is owned by the outbox drainer and is not a worker skip guard.
+
+### Tenant denial and logging
+
+All tenant misses use `TenantAccessNotFound`. Central exception rendering produces D-012 `404` / `resource_missing` and sets `X-Request-Id`. The central handler logs:
+
+| Field | Value |
+| --- | --- |
+| `request_id` | Value from the generated `X-Request-Id` header |
+| `actor_user_id` | Authenticated user's internal ID, or `null` |
+| `target_merchant_public_id` | Known merchant public ID, or `null` |
+| `action` | Route name or action name |
+| `timestamp_utc` | ISO 8601 UTC timestamp ending in `Z` |
+
+Policy denials use D-012 `403` / `permission_denied`; state conflicts use D-012 `409` / `invalid_request_error`; they do not expose internal merchant or user IDs in the response body.
+
+## Success response contract
+
+| Endpoint | Success shape |
+| --- | --- |
+| Merchant list | Stripe-style list: `object: "list"`, `data`, and `has_more`. |
+| Active merchant | Merchant resource with public `id`, `object`, `created`, `livemode`, name, and membership role. |
+| Team list | Member resource list with public user ID, object, created timestamp, livemode, name, email, and membership role. |
+| Leave/remove | HTTP 204 with no body. |
+| Role change | HTTP 200 membership/resource response. |
+| Ownership transfer | HTTP 200 with public `owner_id` and transfer confirmation. |
+| Invite create/resend | HTTP 201/202 invitation resource with public ID, email, role, expiry, and no token or token hash. |
+| Invite accept | HTTP 200 membership response with public merchant/user IDs and role. |
+
+Every successful and failed dashboard response keeps `X-Request-Id`, following the API foundation contract.
+
+## T5 hardening and fixes
+
+The following work is the final T5 hardening state; it supersedes the earlier baseline descriptions above where they differ.
+
+### Authorization, ownership, and locking
+
+- Ownership-transfer authorization is explicit in the controller and checked again by the service before its transaction.
+- Unauthorized callers, including an admin retrying after losing ownership, receive D-012 `403 permission_denied`; no stale-retry bypass remains.
+- Self-transfer, an already-owner target, or a race that changes ownership after authorization returns `409 ownership_transfer_conflict`.
+- `leave()` and `removeMember()` lock the merchant before checking the last-owner invariant. An owner may leave only if another owner remains.
+- The PostgreSQL membership unique constraint on `(merchant_id, user_id)` remains the final defense against duplicate membership inserts.
+
+### Invitation lifecycle and outbox safety
+
+- `create()` and explicit `resend()` generate the token and persist its SHA-256 hash in `merchant_invitations`; the worker never rotates the hash.
+- The raw token is encrypted in `email_outbox.payload` so the worker can decrypt it for the email without putting it in the serialized job. The payload is JSONB, and the JSON-path query is covered by PostgreSQL-backed service tests.
+- Each create/resend attempt uses a versioned key (`dashboard-invitation:{invitation_id}:v{version}`), identical to the job's `uniqueId()`. Pending delivery blocks resend; a completed/failed attempt also has a 60-second cooldown.
+- Accept checks account/email authorization first, then accepted state, expiry, and existing membership before token comparison. Lifecycle conflicts return `409`; an invalid token returns `404`; a unique membership violation maps to `409 recipient_already_member`.
+- A worker ignores future `locked_until` values because they are drainer leases. Mail exceptions are logged with their real class/message and rethrown; the catch path leaves the lease untouched.
+- Successful delivery and the terminal `failed()` callback remove `encrypted_token`. The terminal error message is truncated to 1000 characters. Worker retries use the same staged token.
+
+### Throttling and request contracts
+
+| Limiter | Limit and key |
+| --- | --- |
+| `dashboard-invitation-create` | 10/hour, user ID + merchant |
+| `dashboard-invitation-resend` | 3/15 minutes, user ID + invitation |
+| `dashboard-invitation-accept` | 10/minute, user ID + IP |
+| `dashboard-ownership-transfer` | 5/hour, user ID + merchant |
+| `dashboard-team-mutations` | 20/minute, user ID + merchant |
+| `dashboard-reads` | 60/minute, user ID |
+
+Every throttle emits the standard D-012 `429 rate_limit_error` / `rate_limit_exceeded` body and retains `Retry-After` plus the generated `X-Request-Id`. Rate-limit tests use the array cache to isolate buckets.
+
+`AcceptMerchantInvitationRequest` caps `token` at 512 characters. `MerchantListRequest` rejects empty or whitespace-only cursor values after Laravel request trimming and prohibits supplying both cursor directions. `PublicIdCursorPaginator` qualifies cursor and ordering columns with the model table, including the joined team-user query.
+
+No T4 backlog work was included: the staged-job drainer, dashboard auth service, CORS/Sanctum behavior, and scheduler were left unchanged.
+
+## Test coverage added
+
+The baseline T5 implementation added 38 Pest tests across tenant isolation, invitations, concurrency, and migration backfill. The hardening follow-up extends and updates that coverage:
+
+### Tenant isolation and authorization
+
+1. **`returns 404 when a merchant member requests another merchants team`** — proves cross-merchant team access is not disclosed.
+2. **`returns the same 404 envelope for unknown and non-member merchant ids`** — proves unknown and forbidden tenant lookups are indistinguishable.
+3. **`allows a member to access the active merchant selected by public id`** — proves public-ID resolution succeeds for a member.
+4. **`rejects unauthenticated access to merchant and team operations`** — proves no protected route is default-open.
+5. **`enforces the complete owner ability matrix`** — proves owner access and owner-only operations.
+6. **`enforces the complete admin ability matrix without owner operations`** — proves admins can manage team/API/webhook/payment/settings work but not ownership.
+7. **`enforces the complete developer ability matrix`** — proves developers manage API keys/webhooks and read payment/log data but not team or settings.
+8. **`enforces the complete viewer ability matrix`** — proves viewers have read-only payment/log access.
+9. **`denies merchant abilities to a non-member by default`** — proves membership, not only role, is required.
+10. **`prevents an admin from changing an owners role`** — proves vertical escalation to or over owner is blocked.
+11. **`returns 403 for a same-merchant vertical privilege escalation`** — proves a viewer cannot create invitations.
+12. **`prevents the last owner from leaving the merchant`** — proves the final-owner invariant.
+13. **`transfers ownership atomically and demotes the prior owner to admin`** — proves transfer state changes together.
+14. **`returns forbidden when a demoted owner retries a transfer`** — proves stale unauthorized callers receive 403 rather than bypassing authorization.
+15. **`logs access-control denials with structured request context`** — proves structured fields and UTC timestamp logging.
+
+### Invitations
+
+16. **`stages an invitation with a hashed token and encrypted outbox token`** — proves only a hash is stored on the invitation and the outbox ciphertext corresponds to it.
+17. **`rejects duplicate pending invitations with the D-012 conflict envelope`** — proves duplicate normalized email is rejected.
+18. **`rejects invitations when the email already belongs to a merchant member`** — proves existing members cannot be invited.
+19. **`allows authorized owners and admins to resend an invitation after delivery`** — proves resend authorization and expiry reset.
+20. **`rejects resend while a previous invitation delivery is pending`** — proves overlapping resend is blocked.
+21. **`rejects resending an accepted invitation`** — proves terminal accepted invitations cannot be resent.
+22. **`drains invitation outbox rows to the queue without exposing token data`** — proves dispatch payload remains ID-only.
+23. **`sends an invitation using a one-time token and persists only its hash`** — proves mail delivery and durable hash-only state.
+24. **`refuses to send invitation tokens through the log mailer outside tests`** — proves production fail-close behavior.
+25. **`retries a transient mail failure with the same invitation token`** — proves queue retries do not rotate the hash or token.
+26. **`accepts an invitation for an existing user and adds exactly one membership`** — proves existing-user acceptance.
+27. **`accepts an invitation for a newly registered user`** — proves invite acceptance works after account creation.
+28. **`rejects an invitation when the authenticated email does not match`** — proves cross-account acceptance is blocked.
+29. **`rejects an expired invitation`** — proves expiry is enforced.
+30. **`rejects replaying an accepted invitation without duplicating membership`** — proves replay is single-use.
+31. **`rejects using an invitation id from another merchant`** — proves an invitation cannot cross tenant boundaries.
+
+### Concurrency and migration
+
+32. **`serializes concurrent ownership transfers without creating multiple owners`** — proves one target wins and stale work conflicts.
+33. **`serializes concurrent owner leaves so one owner remains`** — proves concurrent leave cannot remove the final owner.
+34. **`serializes concurrent owner removals so one owner remains`** — proves concurrent removal keeps a valid owner.
+35. **`consumes an invitation once under concurrent acceptance`** — proves replay is prevented under real PostgreSQL locking.
+36. **`backfills legacy ownership idempotently before the old column is removed`** — proves rerunning backfill creates one owner row.
+37. **`refuses to complete ownership migration when a merchant has no owner`** — proves migration fails instead of creating an ownerless state.
+38. **`enforces unique public ids and merchant membership pairs`** — proves public-ID and membership uniqueness constraints.
+
+### Hardening tests
+
+- **`returns a conflict when an owner transfers ownership to themself`** — checks the self-transfer 409.
+- **`returns a conflict when the ownership target already owns the merchant`** — checks the already-owner 409.
+- **`allows an owner to leave when another owner remains`** — documents the permitted non-last-owner leave case.
+- **`rejects whitespace-only merchant team cursors`** — checks blank `starting_after` and `ending_before`, plus mutual exclusion.
+- **`paginates merchant team users through qualified joined ids`** — exercises a cursor on the joined team query.
+- **`sends an invitation even when the drainer lease is in the future`** — proves the worker does not use `locked_until` as a skip guard.
+- **`leaves the drainer lease unchanged after a mail failure`** — verifies the failure catch does not alter the drainer lease.
+- **`preserves a truncated delivery error when the job finally fails`** — verifies 1000-character `last_error` and ciphertext removal.
+- **`rejects resend during the 60-second cooldown and permits it at expiry`** — tests the cooldown boundary and conflict code.
+- **`returns a 404 envelope for an invalid invitation token`** — checks invalid-token semantics.
+- **`returns a membership conflict before comparing an invitation token`** — checks membership-before-token ordering.
+- **`rejects invitation tokens longer than 512 characters`** — checks the request limit.
+- **`rejects invitation acceptance for a disabled account`** — checks the account-status policy guard.
+- **`maps a concurrent merchant membership insert to a conflict`** — exercises the unique-violation mapping.
+- **`enforces the unique merchant membership constraint`** — verifies the database constraint directly.
+- Six `DashboardRateLimitTest` cases cover each limiter's request limit, key scope, D-012 response, `Retry-After`, and `X-Request-Id`.
+
+No live email provider is used in T5 tests. Mail fakes and a custom Symfony test transport provide delivery behavior.
+
+## Validation performed
+
+All required application checks ran inside the Docker `app` service.
+
+| Command or check | Result |
+| --- | --- |
+| `docker compose exec app php vendor/bin/pest` | Passed: 103 tests, 711 assertions across the complete suite. |
+| `docker compose exec app php vendor/bin/pint --test app/Jobs/Dashboard/SendDashboardInvitationEmail.php tests/Feature/MerchantInvitationTest.php tests/Feature/MerchantTenantIsolationTest.php` | Passed: all 3 touched PHP files are formatted. |
+| `docker compose exec app php -d memory_limit=512M vendor/bin/phpstan analyse` | Passed: `[OK] No errors`. |
+| `git diff --check` | Passed with no output. |
+| PostgreSQL concurrency tests | Passed for transfer, leave, remove-owner, and invitation-acceptance races. |
+
+## Issues encountered and their fixes
+
+1. **The tenant resource test initially expected an unwrapped merchant JSON shape.** The test was changed to assert Laravel API Resource's `data` wrapper.
+2. **The invitation create test initially expected an unwrapped invitation JSON shape.** The test was changed to assert `data.object`, `data.email`, and `data.role`.
+3. **An expired-invite test delivered mail before setting the expiry.** The expiry was moved to after delivery so the test exercised an already-delivered, then expired invitation.
+4. **A transient-mail test initially used Laravel `Mail::fake()`, which bypassed the custom transport.** The fake was removed and the custom fail-once Symfony transport was configured.
+5. **Concurrency waiting logic could read stale PostgreSQL lock-waiter counts.** The test holder now clears the PostgreSQL snapshot and waits until both workers reach lock waiting or one worker exits.
+6. **Filtered Laravel collections retained array gaps after filtering conflict codes.** Concurrency assertions now call `values()` before comparing the resulting code array.
+7. **PHPStan could not infer dynamic database row properties, pivot types, and resource casts.** Typed row shapes, model PHPDoc properties, database assertions, and explicit casts were added.
+8. **PHPStan inferred the custom mail transport text body as a resource or non-string value.** The test transport now casts `getTextBody()` to a string before storing the captured message.
+9. **Pest backfill tests used an incorrect global `RuntimeException` import.** The test now relies on the intended `RuntimeException` namespace used by the implementation.
+10. **A stale ownership retry could pass an authorization bypass.** The retry bypass was removed; authorization now produces 403, while post-authorization ownership races retain the 409 conflict.
+11. **Worker retries previously minted and persisted a replacement invitation token.** Token generation moved to create/explicit resend, with the raw value encrypted in the outbox so retries send the same token.
+12. **The worker treated a future drainer lease as a delivery skip condition and cleared the lease after mail errors.** The skip guard and catch-path lease mutation were removed; `locked_until` remains drainer-owned.
+13. **The custom 429 renderer discarded limiter headers.** The D-012 throttle response now preserves the exception headers, including `Retry-After`, while `RequestId` adds `X-Request-Id`.
+14. **The cursor validator used an unsupported `prohibited_with` rule name.** It now uses the installed Laravel validator's `prohibits` rule, and required cursor fields reject whitespace after request trimming.
+15. **Terminal queue failures could leave the encrypted token in the outbox.** The `failed()` callback now removes `encrypted_token` in the same transaction that records the terminal failure and truncated error.
+
+## Not tested
+
+- PostgreSQL RLS is documented but not enabled or exercised.
+- Real SMTP delivery is not exercised; only fakes and a custom Symfony transport are used.
+- Rate-limit behavior is tested with isolated array-cache state; a production Redis load/concurrency test was not performed.
+- The unique-violation mapping is tested with a deterministic PostgreSQL conflict injection; a separate process racing an unrelated membership writer was not exercised.
+- Browser-level redirection or frontend invite-link UX is not part of T5.
+- API-key, webhook, payment, and full settings authorization are implemented in policy matrix paths but are not attached to separate T5 resource controllers because those resource surfaces are not part of this task.
+- A real load test of cross-merchant traffic was not performed.
+- Deployment alerting for repeated invitation delivery failure, stale outbox rows, and denial-log volume remains operational follow-up.
+
+## Pseudocode walkthrough
+
+```text
+Authenticate the dashboard request through Sanctum.
+Resolve the route merchant public ID to the internal merchant row.
+Require the authenticated user to have a merchant_user membership.
+If the merchant or membership is missing, throw TenantAccessNotFound and render 404 resource_missing.
+Run explicit policy authorization; unauthorized callers receive 403 and a structured denial log.
+For ownership transfer, lock the merchant and memberships, recheck state, then transfer or return the correct 409 conflict.
+For leave/removal, lock the merchant before checking that at least one owner will remain.
+For invite create/resend, generate a token, save its hash, encrypt it into a versioned outbox payload, and enforce pending/cooldown guards.
+For invite acceptance, authorize identity/account, check accepted/expired/member state, verify the token, insert membership, and mark accepted atomically.
+The worker decrypts and sends the staged token outside its transaction; retries reuse it and success/terminal failure scrub its ciphertext.
+Apply the route-specific user/merchant/invitation/IP throttles and preserve D-012, Retry-After, and X-Request-Id responses.
+```
