@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use App\Exceptions\MerchantOperationConflict;
+use App\Exceptions\TenantAccessNotFound;
 use App\Http\Middleware\RequestId;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Auth\AuthenticationException;
@@ -11,6 +13,7 @@ use Illuminate\Foundation\Configuration\Middleware;
 use Illuminate\Http\Exceptions\ThrottleRequestsException;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Exceptions\InvalidSignatureException;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
 use Symfony\Component\HttpKernel\Exception\MethodNotAllowedHttpException;
@@ -38,6 +41,25 @@ return Application::configure(basePath: dirname(__DIR__))
                 return null;
             }
 
+            if ($exception instanceof AuthorizationException
+                || $exception instanceof TenantAccessNotFound
+                || $exception instanceof MerchantOperationConflict) {
+                $route = $request->route();
+                $targetMerchantId = $exception instanceof TenantAccessNotFound
+                    ? $exception->targetMerchantPublicId
+                    : $request->route('merchant');
+
+                Log::warning('access_control.denied', [
+                    'request_id' => $request->attributes->get('request_id'),
+                    'actor_user_id' => $request->user()?->getAuthIdentifier(),
+                    'target_merchant_public_id' => is_string($targetMerchantId) ? $targetMerchantId : null,
+                    'action' => $exception instanceof TenantAccessNotFound
+                        ? $exception->action
+                        : ($route?->getName() ?? 'unknown_action'),
+                    'timestamp_utc' => now('UTC')->format('Y-m-d\\TH:i:s\\Z'),
+                ]);
+            }
+
             $error = match (true) {
                 $exception instanceof ValidationException => [
                     'status' => 422,
@@ -52,6 +74,13 @@ return Application::configure(basePath: dirname(__DIR__))
                     'code' => 'authentication_required',
                     'message' => 'Authentication is required.',
                     'param' => null,
+                ],
+                $exception instanceof MerchantOperationConflict => [
+                    'status' => 409,
+                    'type' => 'invalid_request_error',
+                    'code' => $exception->errorCode,
+                    'message' => $exception->getMessage(),
+                    'param' => $exception->param,
                 ],
                 $exception instanceof ThrottleRequestsException => [
                     'status' => 429,
@@ -100,6 +129,10 @@ return Application::configure(basePath: dirname(__DIR__))
             $status = $error['status'];
             unset($error['status']);
 
-            return response()->json(['error' => $error], $status);
+            $headers = $exception instanceof ThrottleRequestsException
+                ? $exception->getHeaders()
+                : [];
+
+            return response()->json(['error' => $error], $status, $headers);
         });
     })->create();

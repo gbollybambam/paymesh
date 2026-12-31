@@ -69,6 +69,52 @@ class AppServiceProvider extends ServiceProvider
             ];
         });
 
+        RateLimiter::for('dashboard-invitation-create', static function (Request $request): Limit {
+            $userId = (string) ($request->user()?->getAuthIdentifier() ?? 'guest');
+            $merchant = (string) $request->route('merchant');
+
+            return Limit::perHour(10)
+                ->by('dashboard-invitation-create:'.$userId.':'.$merchant);
+        });
+
+        RateLimiter::for('dashboard-invitation-resend', static function (Request $request): Limit {
+            $userId = (string) ($request->user()?->getAuthIdentifier() ?? 'guest');
+            $invitation = (string) $request->route('invitation');
+
+            return Limit::perMinutes(15, 3)
+                ->by('dashboard-invitation-resend:'.$userId.':'.$invitation);
+        });
+
+        RateLimiter::for('dashboard-invitation-accept', static function (Request $request): Limit {
+            $userId = (string) ($request->user()?->getAuthIdentifier() ?? 'guest');
+
+            return Limit::perMinute(10)
+                ->by('dashboard-invitation-accept:'.$userId.':'.$request->ip());
+        });
+
+        RateLimiter::for('dashboard-ownership-transfer', static function (Request $request): Limit {
+            $userId = (string) ($request->user()?->getAuthIdentifier() ?? 'guest');
+            $merchant = (string) $request->route('merchant');
+
+            return Limit::perHour(5)
+                ->by('dashboard-ownership-transfer:'.$userId.':'.$merchant);
+        });
+
+        RateLimiter::for('dashboard-team-mutations', static function (Request $request): Limit {
+            $userId = (string) ($request->user()?->getAuthIdentifier() ?? 'guest');
+            $merchant = (string) $request->route('merchant');
+
+            return Limit::perMinute(20)
+                ->by('dashboard-team-mutations:'.$userId.':'.$merchant);
+        });
+
+        RateLimiter::for('dashboard-reads', static function (Request $request): Limit {
+            $userId = (string) ($request->user()?->getAuthIdentifier() ?? 'guest');
+
+            return Limit::perMinute(60)
+                ->by('dashboard-reads:'.$userId);
+        });
+
         ResetPassword::createUrlUsing(static function (User $user, string $token): string {
             $url = rtrim((string) config('app.dashboard_url'), '/').'/reset-password';
 

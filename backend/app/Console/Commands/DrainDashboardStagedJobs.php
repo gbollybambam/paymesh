@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Console\Commands;
 
+use App\Jobs\Dashboard\SendDashboardInvitationEmail;
 use App\Jobs\Dashboard\SendDashboardVerificationEmail;
 use Illuminate\Console\Command;
 use Illuminate\Database\Query\Builder;
@@ -30,17 +31,34 @@ class DrainDashboardStagedJobs extends Command
         foreach ($claimedRows as $row) {
             $payload = json_decode($row['payload'], true, 512, JSON_THROW_ON_ERROR);
 
-            if (! is_array($payload)
-                || ! isset($payload['user_public_id'])
-                || ! is_string($payload['user_public_id'])) {
-                throw new \UnexpectedValueException('The staged verification email payload is invalid.');
+            if (! is_array($payload)) {
+                throw new \UnexpectedValueException('The staged email payload is invalid.');
             }
 
-            $job = (new SendDashboardVerificationEmail(
-                $row['user_id'],
-                $row['idempotency_key'],
-                ['user_public_id' => $payload['user_public_id']],
-            ))->onConnection('redis');
+            if ($row['job_type'] === 'dashboard.verify_email') {
+                if (! isset($payload['user_public_id']) || ! is_string($payload['user_public_id'])) {
+                    throw new \UnexpectedValueException('The staged verification email payload is invalid.');
+                }
+
+                $job = new SendDashboardVerificationEmail(
+                    $row['user_id'],
+                    $row['idempotency_key'],
+                    ['user_public_id' => $payload['user_public_id']],
+                );
+            } elseif ($row['job_type'] === 'dashboard.invitation_email') {
+                if (! isset($payload['invitation_id']) || ! is_int($payload['invitation_id'])) {
+                    throw new \UnexpectedValueException('The staged invitation email payload is invalid.');
+                }
+
+                $job = new SendDashboardInvitationEmail(
+                    $payload['invitation_id'],
+                    $row['idempotency_key'],
+                );
+            } else {
+                throw new \UnexpectedValueException('The staged email job type is invalid.');
+            }
+
+            $job->onConnection('redis');
 
             try {
                 dispatch($job);
@@ -69,7 +87,7 @@ class DrainDashboardStagedJobs extends Command
     }
 
     /**
-     * @return list<array{id: int, idempotency_key: string, user_id: int, payload: string}>
+     * @return list<array{id: int, idempotency_key: string, user_id: int, job_type: string, payload: string}>
      */
     private function claimBatch(): array
     {
@@ -78,7 +96,7 @@ class DrainDashboardStagedJobs extends Command
             $leaseUntil = $now->copy()->addMinutes(self::LEASE_MINUTES);
 
             $rows = DB::table('email_outbox')
-                ->where('job_type', 'dashboard.verify_email')
+                ->whereIn('job_type', ['dashboard.verify_email', 'dashboard.invitation_email'])
                 ->whereNull('dispatched_at')
                 ->whereNull('sent_at')
                 ->whereNull('failed_at')
@@ -89,7 +107,7 @@ class DrainDashboardStagedJobs extends Command
                 ->orderBy('id')
                 ->lock('for update skip locked')
                 ->limit(self::BATCH_SIZE)
-                ->get(['id', 'idempotency_key', 'user_id', 'payload']);
+                ->get(['id', 'idempotency_key', 'user_id', 'job_type', 'payload']);
 
             $claimedRows = [];
 
@@ -105,6 +123,7 @@ class DrainDashboardStagedJobs extends Command
                     'id' => (int) $row->id,
                     'idempotency_key' => (string) $row->idempotency_key,
                     'user_id' => (int) $row->user_id,
+                    'job_type' => (string) $row->job_type,
                     'payload' => (string) $row->payload,
                 ];
             }
