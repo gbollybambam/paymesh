@@ -4,13 +4,14 @@ declare(strict_types=1);
 
 namespace App\Services\Dashboard;
 
-use App\Auth\DashboardVerifyEmail;
 use App\Models\User;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Auth\AuthenticationException;
 use Illuminate\Contracts\Auth\CanResetPassword;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Password;
@@ -19,6 +20,8 @@ use Illuminate\Validation\ValidationException;
 
 class DashboardAuthService
 {
+    private const EMAIL_COOLDOWN_SECONDS = 60;
+
     public function login(Request $request, string $email, string $password): void
     {
         $user = User::query()->where('email', $email)->first();
@@ -45,7 +48,35 @@ class DashboardAuthService
 
     public function sendPasswordResetLink(string $email): void
     {
-        Password::sendResetLink(['email' => $email]);
+        DB::transaction(function () use ($email): void {
+            $user = User::query()
+                ->where('email', $email)
+                ->whereNull('disabled_at')
+                ->lockForUpdate()
+                ->first();
+
+            if ($user === null || $this->hasPendingOrRecentDelivery('dashboard.password_reset_email', $user->getKey())) {
+                return;
+            }
+
+            $token = Password::broker()->createToken($user);
+            $version = DB::table('email_outbox')
+                ->where('job_type', 'dashboard.password_reset_email')
+                ->where('user_id', $user->getKey())
+                ->count() + 1;
+
+            DB::table('email_outbox')->insert([
+                'idempotency_key' => 'dashboard-password-reset:'.$user->getKey().':v'.$version,
+                'job_type' => 'dashboard.password_reset_email',
+                'user_id' => $user->getKey(),
+                'payload' => json_encode([
+                    'encrypted_token' => Crypt::encryptString($token),
+                ], JSON_THROW_ON_ERROR),
+                'attempts' => 0,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+        });
     }
 
     /**
@@ -62,7 +93,7 @@ class DashboardAuthService
 
                 DB::transaction(function () use ($resettable, $password): void {
                     $resettable->forceFill([
-                        'password' => Hash::make($password),
+                        'password' => $password,
                         'remember_token' => Str::random(60),
                     ])->save();
 
@@ -93,10 +124,50 @@ class DashboardAuthService
 
     public function resendVerification(string $email): void
     {
-        $user = User::query()->where('email', $email)->first();
+        DB::transaction(function () use ($email): void {
+            $user = User::query()
+                ->where('email', $email)
+                ->lockForUpdate()
+                ->first();
 
-        if ($user !== null && $user->disabled_at === null && ! $user->hasVerifiedEmail()) {
-            $user->notify(new DashboardVerifyEmail);
+            if ($user === null || $user->disabled_at !== null || $user->hasVerifiedEmail()
+                || $this->hasPendingOrRecentDelivery('dashboard.verify_email', $user->getKey())) {
+                return;
+            }
+
+            $version = DB::table('email_outbox')
+                ->where('job_type', 'dashboard.verify_email')
+                ->where('user_id', $user->getKey())
+                ->where('idempotency_key', 'like', 'dashboard-verification:'.$user->getKey().':v%')
+                ->count() + 1;
+
+            DB::table('email_outbox')->insert([
+                'idempotency_key' => 'dashboard-verification:'.$user->getKey().':v'.$version,
+                'job_type' => 'dashboard.verify_email',
+                'user_id' => $user->getKey(),
+                'payload' => json_encode([
+                    'user_public_id' => $user->public_id,
+                ], JSON_THROW_ON_ERROR),
+                'attempts' => 0,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+        });
+    }
+
+    private function hasPendingOrRecentDelivery(string $jobType, int $userId): bool
+    {
+        $query = DB::table('email_outbox')
+            ->where('job_type', $jobType)
+            ->where('user_id', $userId);
+
+        if ((clone $query)->whereNull('sent_at')->whereNull('failed_at')->exists()) {
+            return true;
         }
+
+        $createdAt = $query->orderByDesc('id')->value('created_at');
+
+        return is_string($createdAt)
+            && now()->lessThan(Carbon::parse($createdAt)->addSeconds(self::EMAIL_COOLDOWN_SECONDS));
     }
 }

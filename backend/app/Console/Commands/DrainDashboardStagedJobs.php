@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Console\Commands;
 
 use App\Jobs\Dashboard\SendDashboardInvitationEmail;
+use App\Jobs\Dashboard\SendDashboardPasswordResetEmail;
 use App\Jobs\Dashboard\SendDashboardVerificationEmail;
 use Illuminate\Console\Command;
 use Illuminate\Database\Query\Builder;
@@ -29,36 +30,59 @@ class DrainDashboardStagedJobs extends Command
         $hasFailures = false;
 
         foreach ($claimedRows as $row) {
-            $payload = json_decode($row['payload'], true, 512, JSON_THROW_ON_ERROR);
+            try {
+                $payload = json_decode($row['payload'], true, 512, JSON_THROW_ON_ERROR);
 
-            if (! is_array($payload)) {
-                throw new \UnexpectedValueException('The staged email payload is invalid.');
-            }
-
-            if ($row['job_type'] === 'dashboard.verify_email') {
-                if (! isset($payload['user_public_id']) || ! is_string($payload['user_public_id'])) {
-                    throw new \UnexpectedValueException('The staged verification email payload is invalid.');
+                if (! is_array($payload) || $row['user_id'] <= 0) {
+                    throw new \UnexpectedValueException('The staged email payload or account id is invalid.');
                 }
 
-                $job = new SendDashboardVerificationEmail(
-                    $row['user_id'],
-                    $row['idempotency_key'],
-                    ['user_public_id' => $payload['user_public_id']],
-                );
-            } elseif ($row['job_type'] === 'dashboard.invitation_email') {
-                if (! isset($payload['invitation_id']) || ! is_int($payload['invitation_id'])) {
-                    throw new \UnexpectedValueException('The staged invitation email payload is invalid.');
+                if ($row['job_type'] === 'dashboard.verify_email') {
+                    if (! isset($payload['user_public_id'])
+                        || ! is_string($payload['user_public_id'])
+                        || $payload['user_public_id'] === '') {
+                        throw new \UnexpectedValueException('The staged verification email payload is invalid.');
+                    }
+
+                    $job = new SendDashboardVerificationEmail(
+                        $row['user_id'],
+                        $row['idempotency_key'],
+                        ['user_public_id' => $payload['user_public_id']],
+                    );
+                } elseif ($row['job_type'] === 'dashboard.invitation_email') {
+                    if (! isset($payload['invitation_id'])
+                        || ! is_int($payload['invitation_id'])
+                        || $payload['invitation_id'] <= 0) {
+                        throw new \UnexpectedValueException('The staged invitation email payload is invalid.');
+                    }
+
+                    $job = new SendDashboardInvitationEmail(
+                        $payload['invitation_id'],
+                        $row['idempotency_key'],
+                    );
+                } elseif ($row['job_type'] === 'dashboard.password_reset_email') {
+                    if (! isset($payload['encrypted_token'])
+                        || ! is_string($payload['encrypted_token'])
+                        || $payload['encrypted_token'] === '') {
+                        throw new \UnexpectedValueException('The staged password reset email payload is invalid.');
+                    }
+
+                    $job = new SendDashboardPasswordResetEmail(
+                        $row['user_id'],
+                        $row['idempotency_key'],
+                    );
+                } else {
+                    throw new \UnexpectedValueException('The staged email job type is invalid.');
                 }
 
-                $job = new SendDashboardInvitationEmail(
-                    $payload['invitation_id'],
-                    $row['idempotency_key'],
-                );
-            } else {
-                throw new \UnexpectedValueException('The staged email job type is invalid.');
-            }
+                $job->onConnection('redis');
+            } catch (Throwable $exception) {
+                $this->recordProcessingFailure($row['id'], $exception);
+                $this->error("Could not process staged email job {$row['id']}; failure recorded.");
+                $hasFailures = true;
 
-            $job->onConnection('redis');
+                continue;
+            }
 
             try {
                 dispatch($job);
@@ -96,10 +120,11 @@ class DrainDashboardStagedJobs extends Command
             $leaseUntil = $now->copy()->addMinutes(self::LEASE_MINUTES);
 
             $rows = DB::table('email_outbox')
-                ->whereIn('job_type', ['dashboard.verify_email', 'dashboard.invitation_email'])
+                ->where('job_type', 'like', 'dashboard.%')
                 ->whereNull('dispatched_at')
                 ->whereNull('sent_at')
                 ->whereNull('failed_at')
+                ->where('attempts', '<', self::MAX_ATTEMPTS)
                 ->where(static function (Builder $query) use ($now): void {
                     $query->whereNull('locked_until')
                         ->orWhere('locked_until', '<=', $now);
@@ -144,15 +169,38 @@ class DrainDashboardStagedJobs extends Command
                 return;
             }
 
-            $attempts = (int) $row->attempts + 1;
+            $attempts = min((int) $row->attempts + 1, self::MAX_ATTEMPTS);
 
             DB::table('email_outbox')
                 ->where('id', $id)
                 ->update([
                     'attempts' => $attempts,
                     'locked_until' => null,
-                    'last_error' => $exception->getMessage(),
+                    'last_error' => mb_substr($exception->getMessage(), 0, 1000),
                     'failed_at' => $attempts >= self::MAX_ATTEMPTS ? now() : null,
+                    'updated_at' => now(),
+                ]);
+        });
+    }
+
+    private function recordProcessingFailure(int $id, Throwable $exception): void
+    {
+        DB::transaction(function () use ($id, $exception): void {
+            $row = DB::table('email_outbox')
+                ->where('id', $id)
+                ->lockForUpdate()
+                ->first();
+
+            if ($row === null || $row->dispatched_at !== null || $row->sent_at !== null || $row->failed_at !== null) {
+                return;
+            }
+
+            DB::table('email_outbox')
+                ->where('id', $id)
+                ->update([
+                    'locked_until' => null,
+                    'last_error' => mb_substr($exception->getMessage(), 0, 1000),
+                    'failed_at' => now(),
                     'updated_at' => now(),
                 ]);
         });
