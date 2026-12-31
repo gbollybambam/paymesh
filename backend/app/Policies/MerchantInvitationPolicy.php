@@ -22,6 +22,7 @@ class MerchantInvitationPolicy
 
     public function accept(User $user, MerchantInvitation $invitation): bool
     {
-        return mb_strtolower(trim($user->email)) === $invitation->email;
+        return $user->disabled_at === null
+            && mb_strtolower(trim($user->email)) === $invitation->email;
     }
 }

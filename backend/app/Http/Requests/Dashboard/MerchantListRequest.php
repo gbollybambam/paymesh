@@ -15,8 +15,8 @@ class MerchantListRequest extends FormRequest
     {
         return [
             'limit' => ['sometimes', 'integer', 'min:1', 'max:100'],
-            'starting_after' => ['nullable', 'string', 'prohibited_with:ending_before'],
-            'ending_before' => ['nullable', 'string', 'prohibited_with:starting_after'],
+            'starting_after' => ['sometimes', 'required', 'string', 'prohibits:ending_before'],
+            'ending_before' => ['sometimes', 'required', 'string', 'prohibits:starting_after'],
         ];
     }
 

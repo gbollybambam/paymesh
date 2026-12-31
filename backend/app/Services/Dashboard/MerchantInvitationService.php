@@ -10,6 +10,9 @@ use App\Exceptions\TenantAccessNotFound;
 use App\Models\Merchant;
 use App\Models\MerchantInvitation;
 use App\Models\User;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Str;
@@ -43,18 +46,19 @@ class MerchantInvitationService
                 );
             }
 
+            $token = Str::random(64);
             $invitation = MerchantInvitation::query()->create([
                 'public_id' => 'inv_'.Str::random(32),
                 'merchant_id' => $lockedMerchant->getKey(),
                 'email' => $email,
                 'role' => $role,
-                'token_hash' => null,
+                'token_hash' => hash('sha256', $token),
                 'invited_by' => $actor->getKey(),
                 'expires_at' => now()->addDays(7),
                 'accepted_at' => null,
             ]);
 
-            $this->stageDelivery($invitation, $actor);
+            $this->stageDelivery($invitation, $actor, $token);
 
             return $invitation;
         });
@@ -108,11 +112,25 @@ class MerchantInvitationService
                 );
             }
 
+            $lastAttemptAt = DB::table('email_outbox')
+                ->where('job_type', 'dashboard.invitation_email')
+                ->where('payload->invitation_id', $lockedInvitation->getKey())
+                ->orderByDesc('id')
+                ->value('created_at');
+
+            if (is_string($lastAttemptAt) && now()->lessThan(Carbon::parse($lastAttemptAt)->addSeconds(60))) {
+                throw new MerchantOperationConflict(
+                    'invitation_resend_cooldown',
+                    'The invitation cannot be resent again yet.',
+                );
+            }
+
+            $token = Str::random(64);
             $lockedInvitation->forceFill([
-                'token_hash' => null,
+                'token_hash' => hash('sha256', $token),
                 'expires_at' => now()->addDays(7),
             ])->save();
-            $this->stageDelivery($lockedInvitation, $actor);
+            $this->stageDelivery($lockedInvitation, $actor, $token);
 
             return $lockedInvitation;
         });
@@ -138,11 +156,6 @@ class MerchantInvitationService
 
             Gate::forUser($actor)->authorize('accept', $lockedInvitation);
 
-            if (! is_string($lockedInvitation->token_hash)
-                || ! hash_equals($lockedInvitation->token_hash, hash('sha256', $token))) {
-                throw new TenantAccessNotFound($merchant->public_id, 'accept_invitation');
-            }
-
             if ($lockedInvitation->accepted_at !== null) {
                 throw new MerchantOperationConflict(
                     'invitation_already_accepted',
@@ -165,13 +178,31 @@ class MerchantInvitationService
                 );
             }
 
-            DB::table('merchant_user')->insert([
-                'merchant_id' => $lockedMerchant->getKey(),
-                'user_id' => $actor->getKey(),
-                'role' => $lockedInvitation->role->value,
-                'created_at' => now(),
-                'updated_at' => now(),
-            ]);
+            if (! is_string($lockedInvitation->token_hash)
+                || ! hash_equals($lockedInvitation->token_hash, hash('sha256', $token))) {
+                throw new TenantAccessNotFound($merchant->public_id, 'accept_invitation');
+            }
+
+            try {
+                DB::table('merchant_user')->insert([
+                    'merchant_id' => $lockedMerchant->getKey(),
+                    'user_id' => $actor->getKey(),
+                    'role' => $lockedInvitation->role->value,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+            } catch (QueryException $exception) {
+                if ($exception->getCode() !== '23505'
+                    || ! str_contains($exception->getMessage(), 'merchant_user_merchant_id_user_id_unique')) {
+                    throw $exception;
+                }
+
+                throw new MerchantOperationConflict(
+                    'recipient_already_member',
+                    'This email already belongs to a merchant member.',
+                    'email',
+                );
+            }
 
             $lockedInvitation->forceFill(['accepted_at' => now()])->save();
 
@@ -196,14 +227,23 @@ class MerchantInvitationService
             ->exists();
     }
 
-    private function stageDelivery(MerchantInvitation $invitation, User $actor): void
+    private function stageDelivery(MerchantInvitation $invitation, User $actor, string $token): void
     {
+        $version = DB::table('email_outbox')
+            ->where('job_type', 'dashboard.invitation_email')
+            ->where('payload->invitation_id', $invitation->getKey())
+            ->count() + 1;
+        $idempotencyKey = 'dashboard-invitation:'.$invitation->getKey().':v'.$version;
+
         DB::table('email_outbox')->insert([
-            'idempotency_key' => 'dashboard-invitation:'.$invitation->getKey().':'.Str::uuid(),
+            'idempotency_key' => $idempotencyKey,
             'job_type' => 'dashboard.invitation_email',
             'user_id' => $actor->getKey(),
             'payload' => json_encode(
-                ['invitation_id' => $invitation->getKey()],
+                [
+                    'invitation_id' => $invitation->getKey(),
+                    'encrypted_token' => Crypt::encryptString($token),
+                ],
                 JSON_THROW_ON_ERROR,
             ),
             'attempts' => 0,

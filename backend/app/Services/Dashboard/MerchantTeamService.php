@@ -80,26 +80,14 @@ class MerchantTeamService
 
     public function transferOwnership(User $actor, Merchant $merchant, User $target): void
     {
-        $canTransfer = Gate::forUser($actor)->allows('transferOwnership', [$merchant, $target]);
-        $isStaleRetry = Gate::forUser($actor)->allows('retryOwnershipTransfer', [$merchant, $target]);
+        Gate::forUser($actor)->authorize('transferOwnership', [$merchant, $target]);
 
-        if (! $canTransfer && ! $isStaleRetry) {
-            Gate::forUser($actor)->authorize('transferOwnership', [$merchant, $target]);
-        }
-
-        DB::transaction(function () use ($actor, $merchant, $target, $canTransfer): void {
+        DB::transaction(function () use ($actor, $merchant, $target): void {
             $lockedMerchant = $this->lockMerchant($merchant);
             $actorRole = $this->lockMemberRole($lockedMerchant, $actor);
             $targetRole = $this->lockMemberRole($lockedMerchant, $target);
 
             if ($actorRole !== MerchantRole::Owner) {
-                throw new MerchantOperationConflict(
-                    'ownership_transfer_conflict',
-                    'The merchant ownership changed before this request completed.',
-                );
-            }
-
-            if (! $canTransfer) {
                 throw new MerchantOperationConflict(
                     'ownership_transfer_conflict',
                     'The merchant ownership changed before this request completed.',

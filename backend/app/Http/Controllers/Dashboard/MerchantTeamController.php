@@ -127,6 +127,7 @@ class MerchantTeamController extends Controller
 
         $activeMerchant = $tenantResolver->resolveActive($actor, $merchant);
         $target = $this->resolveMember($activeMerchant, $request->targetPublicId());
+        Gate::forUser($actor)->authorize('transferOwnership', [$activeMerchant, $target]);
         $team->transferOwnership($actor, $activeMerchant, $target);
 
         return response()->json([

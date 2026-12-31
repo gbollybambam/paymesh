@@ -129,6 +129,10 @@ return Application::configure(basePath: dirname(__DIR__))
             $status = $error['status'];
             unset($error['status']);
 
-            return response()->json(['error' => $error], $status);
+            $headers = $exception instanceof ThrottleRequestsException
+                ? $exception->getHeaders()
+                : [];
+
+            return response()->json(['error' => $error], $status, $headers);
         });
     })->create();

@@ -285,6 +285,22 @@ it('prevents the last owner from leaving the merchant', function (): void {
     expect($merchant->users()->whereKey($owner->getKey())->exists())->toBeTrue();
 });
 
+it('allows an owner to leave when another owner remains', function (): void {
+    /** @var TestCase $this */
+    $owner = User::factory()->create();
+    $remainingOwner = User::factory()->create();
+    $merchant = merchantWithRole($owner, MerchantRole::Owner);
+    $merchant->users()->attach($remainingOwner->getKey(), ['role' => MerchantRole::Owner->value]);
+
+    $response = $this->actingAs($owner)
+        ->deleteJson('/v1/dashboard/merchants/'.$merchant->public_id.'/team/me');
+
+    /** @var TestResponse<Response> $response */
+    $response->assertNoContent();
+    expect($merchant->users()->whereKey($owner->getKey())->exists())->toBeFalse()
+        ->and($merchant->users()->wherePivot('role', MerchantRole::Owner->value)->count())->toBe(1);
+});
+
 it('transfers ownership atomically and demotes the prior owner to admin', function (): void {
     /** @var TestCase $this */
     $owner = User::factory()->create();
@@ -299,7 +315,8 @@ it('transfers ownership atomically and demotes the prior owner to admin', functi
 
     /** @var TestResponse<Response> $response */
     $response->assertOk()
-        ->assertJsonPath('owner_id', $target->public_id);
+        ->assertJsonPath('owner_id', $target->public_id)
+        ->assertJsonStructure(['id', 'object', 'created', 'livemode', 'owner_id']);
 
     $this->assertSame(
         MerchantRole::Admin->value,
@@ -318,7 +335,7 @@ it('transfers ownership atomically and demotes the prior owner to admin', functi
     expect($merchant->users()->wherePivot('role', MerchantRole::Owner->value)->count())->toBe(1);
 });
 
-it('returns the selected conflict envelope when a stale owner retries a transfer', function (): void {
+it('returns forbidden when a demoted owner retries a transfer', function (): void {
     /** @var TestCase $this */
     $owner = User::factory()->create();
     $target = User::factory()->create();
@@ -336,15 +353,107 @@ it('returns the selected conflict envelope when a stale owner retries a transfer
     );
 
     /** @var TestResponse<Response> $retry */
-    $retry->assertConflict()
+    $retry->assertForbidden()
         ->assertExactJson([
             'error' => [
-                'type' => 'invalid_request_error',
-                'code' => 'ownership_transfer_conflict',
-                'message' => 'The merchant ownership changed before this request completed.',
+                'type' => 'permission_error',
+                'code' => 'permission_denied',
+                'message' => 'You do not have permission to perform this action.',
                 'param' => null,
             ],
         ]);
+});
+
+it('returns a conflict when an owner transfers ownership to themself', function (): void {
+    /** @var TestCase $this */
+    $owner = User::factory()->create();
+    $merchant = merchantWithRole($owner, MerchantRole::Owner);
+
+    $response = $this->actingAs($owner)->postJson(
+        '/v1/dashboard/merchants/'.$merchant->public_id.'/ownership-transfers',
+        ['user_id' => $owner->public_id],
+    );
+
+    /** @var TestResponse<Response> $response */
+    $response->assertConflict()
+        ->assertJsonPath('error.code', 'ownership_transfer_conflict')
+        ->assertHeader('X-Request-Id');
+    expect($merchant->users()->wherePivot('role', MerchantRole::Owner->value)->count())->toBe(1);
+});
+
+it('returns a conflict when the ownership target already owns the merchant', function (): void {
+    /** @var TestCase $this */
+    $owner = User::factory()->create();
+    $target = User::factory()->create();
+    $merchant = merchantWithRole($owner, MerchantRole::Owner);
+    $merchant->users()->attach($target->getKey(), ['role' => MerchantRole::Owner->value]);
+
+    $response = $this->actingAs($owner)->postJson(
+        '/v1/dashboard/merchants/'.$merchant->public_id.'/ownership-transfers',
+        ['user_id' => $target->public_id],
+    );
+
+    /** @var TestResponse<Response> $response */
+    $response->assertConflict()
+        ->assertJsonPath('error.code', 'ownership_transfer_conflict')
+        ->assertHeader('X-Request-Id');
+    expect($merchant->users()->wherePivot('role', MerchantRole::Owner->value)->count())->toBe(2);
+});
+
+it('rejects whitespace-only merchant team cursors', function (): void {
+    /** @var TestCase $this */
+    $owner = User::factory()->create();
+    $merchant = merchantWithRole($owner, MerchantRole::Owner);
+
+    $startingAfter = $this->actingAs($owner)->getJson(
+        '/v1/dashboard/merchants/'.$merchant->public_id.'/team?starting_after=%20%20',
+    );
+    $endingBefore = $this->actingAs($owner)->getJson(
+        '/v1/dashboard/merchants/'.$merchant->public_id.'/team?ending_before=%20%20',
+    );
+    $bothCursors = $this->actingAs($owner)->getJson(
+        '/v1/dashboard/merchants/'.$merchant->public_id.'/team?starting_after=cursor-a&ending_before=cursor-b',
+    );
+
+    /** @var TestResponse<Response> $startingAfter */
+    /** @var TestResponse<Response> $endingBefore */
+    /** @var TestResponse<Response> $bothCursors */
+    $startingAfter->assertUnprocessable()->assertJsonPath('error.param', 'starting_after');
+    $endingBefore->assertUnprocessable()->assertJsonPath('error.param', 'ending_before');
+    $bothCursors->assertUnprocessable();
+});
+
+it('paginates merchant team users through qualified joined ids', function (): void {
+    /** @var TestCase $this */
+    $owner = User::factory()->create();
+    $member = User::factory()->create();
+    $merchant = merchantWithRole($owner, MerchantRole::Owner);
+    $merchant->users()->attach($member->getKey(), ['role' => MerchantRole::Viewer->value]);
+
+    $firstPage = $this->actingAs($owner)->getJson(
+        '/v1/dashboard/merchants/'.$merchant->public_id.'/team?limit=1',
+    );
+
+    /** @var TestResponse<Response> $firstPage */
+    $firstPage->assertOk()
+        ->assertJsonPath('object', 'list')
+        ->assertJsonCount(1, 'data')
+        ->assertJsonPath('has_more', true);
+    $firstId = $firstPage->json('data.0.id');
+
+    if (! is_string($firstId)) {
+        throw new RuntimeException('The first team page did not contain a public user id.');
+    }
+
+    $secondPage = $this->actingAs($owner)->getJson(
+        '/v1/dashboard/merchants/'.$merchant->public_id.'/team?limit=1&starting_after='.rawurlencode($firstId),
+    );
+
+    /** @var TestResponse<Response> $secondPage */
+    $secondPage->assertOk()
+        ->assertJsonCount(1, 'data')
+        ->assertJsonPath('has_more', false);
+    expect($secondPage->json('data.0.id'))->not->toBe($firstId);
 });
 
 it('logs access-control denials with structured request context', function (): void {
