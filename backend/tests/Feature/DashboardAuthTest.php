@@ -78,10 +78,10 @@ it('includes additional dashboard origins in CORS and Sanctum stateful domains',
     /** @var TestCase $this */
     $previousEnvironment = $_ENV;
     $previousServer = $_SERVER;
-    $_ENV['DASHBOARD_URL'] = 'https://dashboard.example.test';
-    $_SERVER['DASHBOARD_URL'] = 'https://dashboard.example.test';
-    $_ENV['DASHBOARD_ADDITIONAL_ORIGINS'] = 'https://dashboard-alt.example.test:3443, http://localhost:3001';
-    $_SERVER['DASHBOARD_ADDITIONAL_ORIGINS'] = 'https://dashboard-alt.example.test:3443, http://localhost:3001';
+    $_ENV['DASHBOARD_URL'] = 'https://dashboard.example.test///';
+    $_SERVER['DASHBOARD_URL'] = 'https://dashboard.example.test///';
+    $_ENV['DASHBOARD_ADDITIONAL_ORIGINS'] = ' https://dashboard-alt.example.test:3443/ , http://localhost:3001/// ';
+    $_SERVER['DASHBOARD_ADDITIONAL_ORIGINS'] = ' https://dashboard-alt.example.test:3443/ , http://localhost:3001/// ';
 
     try {
         /** @var array{allowed_origins: list<string>} $cors */
@@ -426,7 +426,8 @@ it('stages password reset tokens encrypted and scrubs them after delivery', func
     $payload = json_decode((string) $outbox->payload, true, 512, JSON_THROW_ON_ERROR);
     $token = Crypt::decryptString($payload['encrypted_token']);
 
-    expect($outbox->idempotency_key)->toBe('dashboard-password-reset:'.$user->id.':v1')
+    expect($outbox->idempotency_key)
+        ->toMatch('/^dashboard-password-reset:'.$user->id.':v1:[0-9a-f-]{36}$/')
         ->and(Password::broker()->tokenExists($user, $token))->toBeTrue();
 
     expect(Artisan::call('dashboard:drain-staged-jobs'))->toBe(0);
@@ -482,6 +483,7 @@ it('skips password reset delivery when the account is disabled', function (): vo
             'encrypted_token' => Crypt::encryptString('one-time-reset-token'),
         ], JSON_THROW_ON_ERROR),
         'attempts' => 0,
+        'locked_until' => now()->addMinutes(5),
         'created_at' => now(),
         'updated_at' => now(),
     ]);
@@ -509,6 +511,7 @@ it('scrubs password reset tokens after terminal delivery failure', function (): 
             'encrypted_token' => Crypt::encryptString('one-time-reset-token'),
         ], JSON_THROW_ON_ERROR),
         'attempts' => 0,
+        'locked_until' => now()->addMinutes(5),
         'created_at' => now(),
         'updated_at' => now(),
     ]);
@@ -522,7 +525,34 @@ it('scrubs password reset tokens after terminal delivery failure', function (): 
     $payload = json_decode((string) $outbox->payload, true, 512, JSON_THROW_ON_ERROR);
     expect($payload)->not->toHaveKey('encrypted_token')
         ->and(mb_strlen((string) $outbox->last_error))->toBe(1000)
+        ->and($outbox->locked_until)->toBeNull()
         ->and($outbox->failed_at)->not->toBeNull();
+});
+
+it('does not overwrite a previously terminal password reset failure', function (): void {
+    /** @var TestCase $this */
+    $user = User::factory()->create(['email' => 'reset-already-failed@example.test']);
+    $failedAt = now()->subMinute();
+    $lastError = 'Earlier terminal delivery failure.';
+    $key = 'dashboard-password-reset:'.$user->id.':v1:'.Str::uuid();
+    $outboxId = DB::table('email_outbox')->insertGetId([
+        'idempotency_key' => $key,
+        'job_type' => 'dashboard.password_reset_email',
+        'user_id' => $user->id,
+        'payload' => json_encode(['user_id' => $user->id], JSON_THROW_ON_ERROR),
+        'attempts' => 0,
+        'failed_at' => $failedAt,
+        'last_error' => $lastError,
+        'created_at' => now()->subMinutes(2),
+        'updated_at' => now()->subMinute(),
+    ]);
+
+    (new SendDashboardPasswordResetEmail($user->id, $key))
+        ->failed(new RuntimeException('A later duplicate failure.'));
+
+    $outbox = DB::table('email_outbox')->where('id', $outboxId)->firstOrFail();
+    expect($outbox->failed_at)->toBe($failedAt->toDateTimeString())
+        ->and($outbox->last_error)->toBe($lastError);
 });
 
 it('blocks password reset resend while delivery is pending', function (): void {
@@ -570,7 +600,61 @@ it('enforces the 60-second password reset cooldown', function (): void {
             ->where('job_type', 'dashboard.password_reset_email')
             ->where('user_id', $user->id)
             ->orderByDesc('id')
-            ->value('idempotency_key'))->toBe('dashboard-password-reset:'.$user->id.':v2');
+            ->value('idempotency_key'))
+            ->toMatch('/^dashboard-password-reset:'.$user->id.':v2:[0-9a-f-]{36}$/');
+    } finally {
+        Carbon::setTestNow();
+    }
+});
+
+it('does not reuse password reset keys after outbox pruning', function (): void {
+    /** @var TestCase $this */
+    Carbon::setTestNow('2026-02-01 12:00:00 UTC');
+    Notification::fake();
+    $user = User::factory()->create(['email' => 'reset-key-pruning@example.test']);
+    $legacyKey = 'dashboard-password-reset:'.$user->id.':v7';
+    DB::table('email_outbox')->insert([
+        'idempotency_key' => $legacyKey,
+        'job_type' => 'dashboard.password_reset_email',
+        'user_id' => $user->id,
+        'payload' => json_encode(['encrypted_token' => 'legacy'], JSON_THROW_ON_ERROR),
+        'attempts' => 0,
+        'sent_at' => now()->subSeconds(61),
+        'created_at' => now()->subSeconds(61),
+        'updated_at' => now()->subSeconds(61),
+    ]);
+
+    try {
+        $this->postJson('/v1/dashboard/auth/forgot-password', ['email' => $user->email])->assertOk();
+        $firstOutbox = DB::table('email_outbox')
+            ->where('job_type', 'dashboard.password_reset_email')
+            ->where('user_id', $user->id)
+            ->where('idempotency_key', '!=', $legacyKey)
+            ->firstOrFail();
+        $firstKey = (string) $firstOutbox->idempotency_key;
+        expect($firstKey)->toMatch('/^dashboard-password-reset:'.$user->id.':v8:[0-9a-f-]{36}$/');
+
+        DB::table('email_outbox')->where('id', $firstOutbox->id)->update([
+            'sent_at' => now(),
+            'created_at' => now(),
+        ]);
+        Carbon::setTestNow(now()->addSeconds(61));
+        DB::table('email_outbox')->where('id', $firstOutbox->id)->delete();
+
+        $this->postJson('/v1/dashboard/auth/forgot-password', ['email' => $user->email])->assertOk();
+        $newOutbox = DB::table('email_outbox')
+            ->where('job_type', 'dashboard.password_reset_email')
+            ->where('user_id', $user->id)
+            ->where('idempotency_key', '!=', $legacyKey)
+            ->firstOrFail();
+        $newKey = (string) $newOutbox->idempotency_key;
+
+        (new SendDashboardPasswordResetEmail($user->id, $firstKey))->handle();
+
+        expect($newKey)->toMatch('/^dashboard-password-reset:'.$user->id.':v8:[0-9a-f-]{36}$/')
+            ->and($newKey)->not->toBe($firstKey)
+            ->and(DB::table('email_outbox')->where('id', $newOutbox->id)->value('sent_at'))->toBeNull();
+        Notification::assertNothingSent();
     } finally {
         Carbon::setTestNow();
     }
@@ -827,7 +911,7 @@ it('resends verification only for eligible accounts and is idempotent for verifi
     expect(DB::table('email_outbox')
         ->where('job_type', 'dashboard.verify_email')
         ->where('user_id', $unverified->id)
-        ->where('idempotency_key', 'dashboard-verification:'.$unverified->id.':v1')
+        ->where('idempotency_key', 'like', 'dashboard-verification:'.$unverified->id.':v1:%')
         ->exists())->toBeTrue();
     $resend->assertHeader('X-Request-Id');
 });
@@ -860,7 +944,69 @@ it('blocks verification resend while pending and applies the 60-second cooldown'
             ->where('job_type', 'dashboard.verify_email')
             ->where('user_id', $user->id)
             ->orderByDesc('id')
-            ->value('idempotency_key'))->toBe('dashboard-verification:'.$user->id.':v2');
+            ->value('idempotency_key'))
+            ->toMatch('/^dashboard-verification:'.$user->id.':v2:[0-9a-f-]{36}$/');
+    } finally {
+        Carbon::setTestNow();
+    }
+});
+
+it('does not reuse verification resend keys after outbox pruning', function (): void {
+    /** @var TestCase $this */
+    Carbon::setTestNow('2026-02-01 12:00:00 UTC');
+    Notification::fake();
+    $user = User::factory()->create([
+        'email' => 'verification-key-pruning@example.test',
+        'email_verified_at' => null,
+    ]);
+    $legacyKey = 'dashboard-verification:'.$user->id.':v7';
+    DB::table('email_outbox')->insert([
+        'idempotency_key' => $legacyKey,
+        'job_type' => 'dashboard.verify_email',
+        'user_id' => $user->id,
+        'payload' => json_encode(['user_public_id' => $user->public_id], JSON_THROW_ON_ERROR),
+        'attempts' => 0,
+        'sent_at' => now()->subSeconds(61),
+        'created_at' => now()->subSeconds(61),
+        'updated_at' => now()->subSeconds(61),
+    ]);
+    $path = '/v1/dashboard/auth/email/verification-notification';
+
+    try {
+        $this->postJson($path, ['email' => $user->email])->assertOk();
+        $firstOutbox = DB::table('email_outbox')
+            ->where('job_type', 'dashboard.verify_email')
+            ->where('user_id', $user->id)
+            ->where('idempotency_key', '!=', $legacyKey)
+            ->firstOrFail();
+        $firstKey = (string) $firstOutbox->idempotency_key;
+        expect($firstKey)->toMatch('/^dashboard-verification:'.$user->id.':v8:[0-9a-f-]{36}$/');
+
+        DB::table('email_outbox')->where('id', $firstOutbox->id)->update([
+            'sent_at' => now(),
+            'created_at' => now(),
+        ]);
+        Carbon::setTestNow(now()->addSeconds(61));
+        DB::table('email_outbox')->where('id', $firstOutbox->id)->delete();
+
+        $this->postJson($path, ['email' => $user->email])->assertOk();
+        $newOutbox = DB::table('email_outbox')
+            ->where('job_type', 'dashboard.verify_email')
+            ->where('user_id', $user->id)
+            ->where('idempotency_key', '!=', $legacyKey)
+            ->firstOrFail();
+        $newKey = (string) $newOutbox->idempotency_key;
+
+        (new SendDashboardVerificationEmail(
+            $user->id,
+            $firstKey,
+            ['user_public_id' => $user->public_id],
+        ))->handle();
+
+        expect($newKey)->toMatch('/^dashboard-verification:'.$user->id.':v8:[0-9a-f-]{36}$/')
+            ->and($newKey)->not->toBe($firstKey)
+            ->and(DB::table('email_outbox')->where('id', $newOutbox->id)->value('sent_at'))->toBeNull();
+        Notification::assertNothingSent();
     } finally {
         Carbon::setTestNow();
     }
@@ -1000,7 +1146,10 @@ it('records poison outbox rows and continues processing the batch', function ():
             'job_type' => 'dashboard.invitation_email',
             'payload' => json_encode(['invitation_id' => 'not-an-integer'], JSON_THROW_ON_ERROR),
         ],
-        ['job_type' => 'dashboard.future_email', 'payload' => '{}'],
+        [
+            'job_type' => 'dashboard.password_reset_email',
+            'payload' => json_encode(['encrypted_token' => 12], JSON_THROW_ON_ERROR),
+        ],
     ];
     $ids = [];
 
@@ -1029,6 +1178,29 @@ it('records poison outbox rows and continues processing the batch', function ():
     Bus::assertNothingDispatched();
 });
 
+it('does not claim unknown dashboard job types during rolling deployment', function (): void {
+    /** @var TestCase $this */
+    config(['cache.default' => 'array']);
+    Bus::fake();
+    $user = User::factory()->create();
+    $outboxId = DB::table('email_outbox')->insertGetId([
+        'idempotency_key' => 'dashboard.future_email:'.$user->id.':v1:'.Str::uuid(),
+        'job_type' => 'dashboard.future_email',
+        'user_id' => $user->id,
+        'payload' => json_encode(['future_payload' => true], JSON_THROW_ON_ERROR),
+        'attempts' => 0,
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+
+    expect(Artisan::call('dashboard:drain-staged-jobs'))->toBe(0);
+
+    $outbox = DB::table('email_outbox')->where('id', $outboxId)->firstOrFail();
+    expect($outbox->dispatched_at)->toBeNull()
+        ->and($outbox->failed_at)->toBeNull()
+        ->and($outbox->locked_until)->toBeNull();
+    Bus::assertNothingDispatched();
+});
 it('does not claim outbox rows at the queue push attempt ceiling', function (): void {
     /** @var TestCase $this */
     config(['cache.default' => 'array']);
@@ -1322,6 +1494,91 @@ it('skips verification jobs for missing, disabled, or already-verified users', f
         ->toBeNull()
         ->and(DB::table('email_outbox')->where('idempotency_key', 'verify_email:'.$verified->id)->value('sent_at'))
         ->toBeNull();
+});
+
+it('marks exhausted verification emails failed and releases their leases', function (): void {
+    /** @var TestCase $this */
+    $user = User::factory()->create(['email_verified_at' => null]);
+    $key = 'dashboard-verification:'.$user->id.':v1:'.Str::uuid();
+    $outboxId = DB::table('email_outbox')->insertGetId([
+        'idempotency_key' => $key,
+        'job_type' => 'dashboard.verify_email',
+        'user_id' => $user->id,
+        'payload' => json_encode(['user_public_id' => $user->public_id], JSON_THROW_ON_ERROR),
+        'attempts' => 0,
+        'locked_until' => now()->addMinutes(5),
+        'dispatched_at' => now(),
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+
+    (new SendDashboardVerificationEmail($user->id, $key, [
+        'user_public_id' => $user->public_id,
+    ]))->failed(new RuntimeException(str_repeat('x', 1100)));
+
+    $outbox = DB::table('email_outbox')->where('id', $outboxId)->firstOrFail();
+    expect($outbox->failed_at)->not->toBeNull()
+        ->and($outbox->locked_until)->toBeNull()
+        ->and(mb_strlen((string) $outbox->last_error))->toBe(1000)
+        ->and($outbox->sent_at)->toBeNull();
+});
+
+it('does not rewrite sent or already failed verification outbox rows', function (): void {
+    /** @var TestCase $this */
+    $sentUser = User::factory()->create(['email_verified_at' => null]);
+    $failedUser = User::factory()->create(['email_verified_at' => null]);
+    $sentKey = 'dashboard-verification:'.$sentUser->id.':v1:'.Str::uuid();
+    $failedKey = 'dashboard-verification:'.$failedUser->id.':v1:'.Str::uuid();
+    $sentAt = now()->subMinute();
+    $failedAt = now()->subMinutes(2);
+    $sentLease = now()->addMinutes(5);
+
+    foreach ([
+        [
+            'idempotency_key' => $sentKey,
+            'user_id' => $sentUser->id,
+            'payload' => json_encode(['user_public_id' => $sentUser->public_id], JSON_THROW_ON_ERROR),
+            'sent_at' => $sentAt,
+            'failed_at' => null,
+            'locked_until' => $sentLease,
+            'last_error' => 'Keep sent row unchanged.',
+        ],
+        [
+            'idempotency_key' => $failedKey,
+            'user_id' => $failedUser->id,
+            'payload' => json_encode(['user_public_id' => $failedUser->public_id], JSON_THROW_ON_ERROR),
+            'sent_at' => null,
+            'failed_at' => $failedAt,
+            'locked_until' => null,
+            'last_error' => 'Keep prior terminal error.',
+        ],
+    ] as $row) {
+        DB::table('email_outbox')->insert([
+            ...$row,
+            'job_type' => 'dashboard.verify_email',
+            'attempts' => 5,
+            'created_at' => now()->subMinutes(3),
+            'updated_at' => now(),
+        ]);
+    }
+
+    (new SendDashboardVerificationEmail($sentUser->id, $sentKey, [
+        'user_public_id' => $sentUser->public_id,
+    ]))->failed(new RuntimeException('Late sent failure.'));
+    (new SendDashboardVerificationEmail($failedUser->id, $failedKey, [
+        'user_public_id' => $failedUser->public_id,
+    ]))->failed(new RuntimeException('Duplicate terminal failure.'));
+
+    expect(DB::table('email_outbox')->where('idempotency_key', $sentKey)->value('failed_at'))
+        ->toBeNull()
+        ->and(DB::table('email_outbox')->where('idempotency_key', $sentKey)->value('last_error'))
+        ->toBe('Keep sent row unchanged.')
+        ->and(DB::table('email_outbox')->where('idempotency_key', $sentKey)->value('locked_until'))
+        ->toBe($sentLease->toDateTimeString())
+        ->and(DB::table('email_outbox')->where('idempotency_key', $failedKey)->value('failed_at'))
+        ->toBe($failedAt->toDateTimeString())
+        ->and(DB::table('email_outbox')->where('idempotency_key', $failedKey)->value('last_error'))
+        ->toBe('Keep prior terminal error.');
 });
 
 it('rate limits reset-password by normalized email and ip with the D-012 response headers', function (): void {

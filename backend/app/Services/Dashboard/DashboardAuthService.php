@@ -60,13 +60,14 @@ class DashboardAuthService
             }
 
             $token = Password::broker()->createToken($user);
-            $version = DB::table('email_outbox')
-                ->where('job_type', 'dashboard.password_reset_email')
-                ->where('user_id', $user->getKey())
-                ->count() + 1;
+            $version = $this->nextOutboxVersion(
+                'dashboard.password_reset_email',
+                $user->getKey(),
+                'dashboard-password-reset:'.$user->getKey().':',
+            );
 
             DB::table('email_outbox')->insert([
-                'idempotency_key' => 'dashboard-password-reset:'.$user->getKey().':v'.$version,
+                'idempotency_key' => 'dashboard-password-reset:'.$user->getKey().':v'.$version.':'.Str::uuid(),
                 'job_type' => 'dashboard.password_reset_email',
                 'user_id' => $user->getKey(),
                 'payload' => json_encode([
@@ -135,14 +136,14 @@ class DashboardAuthService
                 return;
             }
 
-            $version = DB::table('email_outbox')
-                ->where('job_type', 'dashboard.verify_email')
-                ->where('user_id', $user->getKey())
-                ->where('idempotency_key', 'like', 'dashboard-verification:'.$user->getKey().':v%')
-                ->count() + 1;
+            $version = $this->nextOutboxVersion(
+                'dashboard.verify_email',
+                $user->getKey(),
+                'dashboard-verification:'.$user->getKey().':',
+            );
 
             DB::table('email_outbox')->insert([
-                'idempotency_key' => 'dashboard-verification:'.$user->getKey().':v'.$version,
+                'idempotency_key' => 'dashboard-verification:'.$user->getKey().':v'.$version.':'.Str::uuid(),
                 'job_type' => 'dashboard.verify_email',
                 'user_id' => $user->getKey(),
                 'payload' => json_encode([
@@ -169,5 +170,30 @@ class DashboardAuthService
 
         return is_string($createdAt)
             && now()->lessThan(Carbon::parse($createdAt)->addSeconds(self::EMAIL_COOLDOWN_SECONDS));
+    }
+
+    private function nextOutboxVersion(string $jobType, int $userId, string $keyPrefix): int
+    {
+        $maxVersion = 0;
+        $keys = DB::table('email_outbox')
+            ->where('job_type', $jobType)
+            ->where('user_id', $userId)
+            ->where('idempotency_key', 'like', $keyPrefix.'v%')
+            ->pluck('idempotency_key');
+        $pattern = '/^'.preg_quote($keyPrefix, '/').'v([1-9][0-9]*)(?::|$)/';
+
+        foreach ($keys as $key) {
+            if (! is_string($key) || preg_match($pattern, $key, $matches) !== 1) {
+                continue;
+            }
+
+            $version = filter_var($matches[1], FILTER_VALIDATE_INT);
+
+            if (is_int($version)) {
+                $maxVersion = max($maxVersion, $version);
+            }
+        }
+
+        return $maxVersion + 1;
     }
 }

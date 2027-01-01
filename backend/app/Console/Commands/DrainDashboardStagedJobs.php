@@ -20,6 +20,12 @@ class DrainDashboardStagedJobs extends Command
 
     private const MAX_ATTEMPTS = 5;
 
+    private const SUPPORTED_JOB_TYPES = [
+        'dashboard.verify_email',
+        'dashboard.invitation_email',
+        'dashboard.password_reset_email',
+    ];
+
     protected $signature = 'dashboard:drain-staged-jobs';
 
     protected $description = 'Dispatch staged dashboard email jobs to the Redis queue.';
@@ -120,7 +126,7 @@ class DrainDashboardStagedJobs extends Command
             $leaseUntil = $now->copy()->addMinutes(self::LEASE_MINUTES);
 
             $rows = DB::table('email_outbox')
-                ->where('job_type', 'like', 'dashboard.%')
+                ->whereIn('job_type', self::SUPPORTED_JOB_TYPES)
                 ->whereNull('dispatched_at')
                 ->whereNull('sent_at')
                 ->whereNull('failed_at')

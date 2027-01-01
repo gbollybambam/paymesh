@@ -13,6 +13,7 @@ use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\DB;
 use LogicException;
+use Throwable;
 
 class SendDashboardVerificationEmail implements ShouldBeUnique, ShouldQueue
 {
@@ -102,5 +103,20 @@ class SendDashboardVerificationEmail implements ShouldBeUnique, ShouldQueue
                     'updated_at' => now(),
                 ]);
         });
+    }
+
+    public function failed(Throwable $exception): void
+    {
+        DB::table('email_outbox')
+            ->where('idempotency_key', $this->idempotencyKey)
+            ->where('job_type', 'dashboard.verify_email')
+            ->whereNull('sent_at')
+            ->whereNull('failed_at')
+            ->update([
+                'failed_at' => now(),
+                'locked_until' => null,
+                'last_error' => mb_substr($exception->getMessage(), 0, 1000),
+                'updated_at' => now(),
+            ]);
     }
 }

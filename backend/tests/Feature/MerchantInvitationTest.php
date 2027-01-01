@@ -226,13 +226,57 @@ it('allows authorized owners and admins to resend an invitation after delivery',
     $newPayload = json_decode((string) $newOutbox->payload, true, 512, JSON_THROW_ON_ERROR);
 
     expect($newOutbox->id)->not->toBe($initialOutbox)
-        ->and($newOutbox->idempotency_key)->toBe('dashboard-invitation:'.$invitation->getKey().':v2')
+        ->and($newOutbox->idempotency_key)
+        ->toMatch('/^dashboard-invitation:'.$invitation->getKey().':v2:[0-9a-f-]{36}$/')
         ->and($newPayload['invitation_id'])->toBe($invitation->getKey())
         ->and(hash('sha256', Crypt::decryptString($newPayload['encrypted_token'])))
         ->toBe($invitation->refresh()->token_hash)
         ->and($invitation->token_hash)->not->toBe($oldHash)
         ->and($invitation->refresh()->expires_at->toIso8601String())
         ->toBe(now()->addDays(7)->toIso8601String());
+});
+
+it('does not reuse invitation resend keys after outbox pruning', function (): void {
+    /** @var TestCase $this */
+    Mail::fake();
+    Carbon::setTestNow('2026-01-01 12:00:00 UTC');
+    $owner = User::factory()->create();
+    $merchant = merchantForInvitations($owner);
+    $invitation = makeInvitationForDelivery($merchant, $owner, 'resend-key-pruning@example.test');
+    $legacyKey = 'dashboard-invitation:'.$invitation->getKey().':v5';
+    DB::table('email_outbox')->insert([
+        'idempotency_key' => $legacyKey,
+        'job_type' => 'dashboard.invitation_email',
+        'user_id' => $owner->getKey(),
+        'payload' => json_encode(['invitation_id' => $invitation->getKey()], JSON_THROW_ON_ERROR),
+        'attempts' => 0,
+        'sent_at' => now()->subSeconds(61),
+        'created_at' => now()->subSeconds(61),
+        'updated_at' => now()->subSeconds(61),
+    ]);
+    $path = '/v1/dashboard/merchants/'.$merchant->public_id.'/invitations/'.$invitation->public_id.'/resend';
+
+    $this->actingAs($owner)->postJson($path)->assertAccepted();
+    $firstOutbox = invitationOutboxRow($invitation);
+    $firstKey = $firstOutbox->idempotency_key;
+    expect($firstKey)->toMatch('/^dashboard-invitation:'.$invitation->getKey().':v6:[0-9a-f-]{36}$/');
+
+    DB::table('email_outbox')->where('id', $firstOutbox->id)->update([
+        'sent_at' => now(),
+        'created_at' => now(),
+    ]);
+    Carbon::setTestNow(now()->addSeconds(61));
+    DB::table('email_outbox')->where('id', $firstOutbox->id)->delete();
+
+    $this->postJson($path)->assertAccepted();
+    $newOutbox = invitationOutboxRow($invitation);
+    $newKey = $newOutbox->idempotency_key;
+    (new SendDashboardInvitationEmail((int) $invitation->getKey(), $firstKey))->handle();
+
+    expect($newKey)->toMatch('/^dashboard-invitation:'.$invitation->getKey().':v6:[0-9a-f-]{36}$/')
+        ->and($newKey)->not->toBe($firstKey)
+        ->and($newOutbox->sent_at)->toBeNull();
+    Mail::assertNothingSent();
 });
 
 it('rejects resend while a previous invitation delivery is pending', function (): void {

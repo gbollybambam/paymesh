@@ -3,9 +3,9 @@
 declare(strict_types=1);
 
 $dashboardOrigins = array_values(array_unique(array_filter([
-    (string) env('DASHBOARD_URL', env('APP_URL', 'http://localhost')),
+    rtrim(trim((string) env('DASHBOARD_URL', env('APP_URL', 'http://localhost'))), '/'),
     ...array_map(
-        'trim',
+        static fn (string $origin): string => rtrim(trim($origin), '/'),
         explode(',', (string) env('DASHBOARD_ADDITIONAL_ORIGINS', '')),
     ),
 ])));

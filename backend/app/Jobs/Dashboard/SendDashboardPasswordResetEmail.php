@@ -134,6 +134,7 @@ class SendDashboardPasswordResetEmail implements ShouldBeUnique, ShouldQueue
             $outboxRow = DB::table('email_outbox')
                 ->where('idempotency_key', $this->idempotencyKey)
                 ->whereNull('sent_at')
+                ->whereNull('failed_at')
                 ->lockForUpdate()
                 ->first();
 
@@ -153,6 +154,7 @@ class SendDashboardPasswordResetEmail implements ShouldBeUnique, ShouldQueue
                 ->where('id', $outboxRow->id)
                 ->update([
                     'failed_at' => now(),
+                    'locked_until' => null,
                     'last_error' => mb_substr($exception->getMessage(), 0, 1000),
                     'payload' => json_encode($payload, JSON_THROW_ON_ERROR),
                     'updated_at' => now(),
