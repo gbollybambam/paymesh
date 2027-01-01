@@ -1009,6 +1009,12 @@ Empty or non-JSON decrypted response bodies fail closed through the sanitized AP
 
 Authentication failure logs include key public ID when known, merchant public ID when known, livemode, request ID, route/action, UTC timestamp, and a reason. Raw keys and hashes are excluded. Missing/invalid livemode context currently raises a validation error before `recordFailure()` and does not create a dedicated `api_key.authentication_failed` event or increment the failed-auth bucket; the general request-ID middleware still logs the request ID.
 
+### Named limiter cache keys in feature tests
+
+The merchant-team `GET /v1/dashboard/merchants/{merchant}/team` route uses `throttle:dashboard-reads`. Its named limit is configured with the logical key `dashboard-reads:{userId}`, but Laravel's named throttle middleware hashes the limiter name concatenated with that key before storing it. The actual rate-limit bucket is therefore `md5('dashboard-reads' . 'dashboard-reads:{userId}')`; clearing only the unhashed logical key leaves the bucket untouched.
+
+CI and `phpunit.xml` configure `CACHE_STORE=redis`, and no separate `cache.limiter` store is configured, so the rate limiter uses Redis. Flushing or selecting the array cache does not clear that Redis bucket. `MerchantTenantIsolationTest` now clears the actual hashed bucket through the `RateLimiter` instance before making its access-denial request. This is test-only isolation; it does not change the production limiter or the 60-requests-per-minute assertion in `DashboardRateLimitTest`.
+
 ## Test coverage added
 
 `backend/tests/Feature/ApiKeyTest.php` contains 31 API-key feature tests. PostgreSQL is used through the Docker `app` service, and the concurrency cases use separate processes/connections where needed.
@@ -1086,13 +1092,13 @@ All PHP checks were run inside the Docker `app` service.
 
 | Command or check | Result |
 | --- | --- |
-| `docker compose exec app php vendor/bin/pest` | Passed before the latest `recoverClaim()` ordering follow-up: 151 tests, 1,160 assertions. |
+| `docker compose exec app php vendor/bin/pest` | Passed after the `recoverClaim()` ordering and named-limiter test-isolation follow-ups: 151 tests, 1,164 assertions. |
 | `docker compose exec app php vendor/bin/pest tests/Feature/ApiKeyTest.php` | Passed after the latest follow-up: 31 tests, 346 assertions. |
 | `docker compose exec app php -d memory_limit=512M vendor/bin/phpstan analyse` | Passed after the latest follow-up: `[OK] No errors`. |
 | `docker compose exec app php vendor/bin/pint --test app/Services/ApiKeys/IdempotencyService.php tests/Feature/ApiKeyTest.php` | Passed after the latest follow-up: both touched PHP files are formatted. |
 | `git diff --check` | Passed after the latest follow-up with no output. |
 
-The full Pest suite has not been rerun after the narrow active-lease recovery-order fix; the API-key feature suite, PHPStan, Pint, and diff check were rerun after it.
+The full Pest suite was rerun after the active-lease recovery-order and named-limiter isolation fixes. PHPStan, Pint, and the focused API-key suite results above predate only the later test-isolation and documentation changes.
 
 ## Remaining confirmations and not tested
 
