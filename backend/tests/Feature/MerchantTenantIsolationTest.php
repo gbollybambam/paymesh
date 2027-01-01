@@ -467,7 +467,8 @@ it('logs access-control denials with structured request context', function (): v
     });
     $actor = User::factory()->create();
     $merchant = merchantWithRole(User::factory()->create(), MerchantRole::Owner);
-    RateLimiter::clear('dashboard-reads:'.$actor->getAuthIdentifier());
+    $limiterKey = 'dashboard-reads:'.$actor->getAuthIdentifier();
+    RateLimiter::clear(md5('dashboard-reads'.$limiterKey));
 
     $response = $this->actingAs($actor)
         ->getJson('/v1/dashboard/merchants/'.$merchant->public_id.'/team');
