@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Providers;
 
+use App\Models\ApiKey;
 use App\Models\User;
 use Illuminate\Auth\Notifications\ResetPassword;
 use Illuminate\Cache\RateLimiting\Limit;
@@ -112,6 +113,33 @@ class AppServiceProvider extends ServiceProvider
 
             return Limit::perMinute(60)
                 ->by('dashboard-reads:'.$userId);
+        });
+
+        RateLimiter::for('api-key-auth-failures', static function (Request $request): Limit {
+            return Limit::perMinute(5)->by('api-key-auth-failures:'.($request->ip() ?? 'unknown'));
+        });
+
+        RateLimiter::for('dashboard-api-key-mutations', static function (Request $request): Limit {
+            $userId = (string) ($request->user()?->getAuthIdentifier() ?? 'guest');
+            $merchant = (string) $request->route('merchant');
+
+            return Limit::perHour(10)
+                ->by('dashboard-api-key-mutations:'.$merchant.':'.$userId);
+        });
+
+        RateLimiter::for('api-key-traffic', static function (Request $request): Limit {
+            $apiKey = $request->attributes->get('api_key');
+
+            if ($apiKey instanceof ApiKey) {
+                return Limit::perMinute(60)
+                    ->by('api-key-traffic:'.$apiKey->merchant_id.':'.$apiKey->public_id);
+            }
+
+            $userId = (string) ($request->user()?->getAuthIdentifier() ?? 'guest');
+            $merchant = (string) $request->route('merchant');
+
+            return Limit::perMinute(60)
+                ->by('api-key-traffic:dashboard:'.$merchant.':'.$userId);
         });
 
         ResetPassword::createUrlUsing(static function (User $user, string $token): string {

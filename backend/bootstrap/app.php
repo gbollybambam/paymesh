@@ -2,8 +2,11 @@
 
 declare(strict_types=1);
 
+use App\Exceptions\InvalidApiCursor;
 use App\Exceptions\MerchantOperationConflict;
 use App\Exceptions\TenantAccessNotFound;
+use App\Http\Middleware\AuthenticateApiKey;
+use App\Http\Middleware\EnsureApiKeyScope;
 use App\Http\Middleware\RequestId;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Auth\AuthenticationException;
@@ -30,6 +33,10 @@ return Application::configure(basePath: dirname(__DIR__))
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->prepend(RequestId::class);
         $middleware->statefulApi();
+        $middleware->alias([
+            'api.key' => AuthenticateApiKey::class,
+            'api.scope' => EnsureApiKeyScope::class,
+        ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         $exceptions->shouldRenderJsonWhen(
@@ -68,6 +75,13 @@ return Application::configure(basePath: dirname(__DIR__))
                     'message' => 'One or more request parameters are invalid.',
                     'param' => array_key_first($exception->errors()),
                 ],
+                $exception instanceof InvalidApiCursor => [
+                    'status' => 400,
+                    'type' => 'invalid_request_error',
+                    'code' => 'invalid_cursor',
+                    'message' => $exception->getMessage(),
+                    'param' => $exception->param,
+                ],
                 $exception instanceof AuthenticationException => [
                     'status' => 401,
                     'type' => 'authentication_error',
@@ -77,7 +91,9 @@ return Application::configure(basePath: dirname(__DIR__))
                 ],
                 $exception instanceof MerchantOperationConflict => [
                     'status' => 409,
-                    'type' => 'invalid_request_error',
+                    'type' => str_starts_with($exception->errorCode, 'idempotency_')
+                        ? 'idempotency_error'
+                        : 'invalid_request_error',
                     'code' => $exception->errorCode,
                     'message' => $exception->getMessage(),
                     'param' => $exception->param,
