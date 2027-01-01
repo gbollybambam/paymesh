@@ -210,6 +210,42 @@ it('requires explicit scopes when creating a restricted key', function (): void 
     expect($created->json('data.secret'))->toStartWith('rk_test_');
 });
 
+it('accepts supported restricted scopes and rejects unsupported scopes and wildcard', function (): void {
+    /** @var TestCase $this */
+    $owner = User::factory()->create();
+    $merchant = apiKeyTestMerchant($owner);
+    $path = '/v1/dashboard/merchants/'.$merchant->public_id.'/api-keys';
+
+    $valid = $this->actingAs($owner)
+        ->withHeader('Idempotency-Key', 'supported-write-scope')
+        ->postJson($path, [
+            'name' => 'Write key',
+            'livemode' => false,
+            'key_type' => 'restricted',
+            'scopes' => ['payments:write'],
+        ]);
+
+    /** @var TestResponse<Response> $valid */
+    $valid->assertCreated()->assertJsonPath('data.scopes', ['payments:write']);
+
+    foreach (['payments:admin', '*'] as $index => $scope) {
+        $invalid = $this->actingAs($owner)
+            ->withHeader('Idempotency-Key', 'unsupported-scope-'.$index)
+            ->postJson($path, [
+                'name' => 'Invalid restricted key',
+                'livemode' => false,
+                'key_type' => 'restricted',
+                'scopes' => [$scope],
+            ]);
+
+        /** @var TestResponse<Response> $invalid */
+        $invalid->assertUnprocessable()
+            ->assertJsonPath('error.type', 'invalid_request_error');
+    }
+
+    expect(ApiKey::query()->count())->toBe(1);
+});
+
 it('allows owners to create live keys without a KYC gate', function (): void {
     /** @var TestCase $this */
     $owner = User::factory()->create();
@@ -284,6 +320,9 @@ it('replays a create request without minting another key or storing plaintext', 
         ->assertHeader('Idempotent-Replayed', 'true')
         ->assertJsonPath('data.id', $first->json('data.id'))
         ->assertJsonPath('data.secret', $secret);
+    expect($first->headers->get('X-Request-Id'))->toBeString()
+        ->and($replayed->headers->get('X-Request-Id'))->toBeString()
+        ->and($replayed->headers->get('X-Request-Id'))->not->toBe($first->headers->get('X-Request-Id'));
 
     $record = DB::table('api_idempotency_records')->first();
     if ($record === null) {
@@ -299,6 +338,93 @@ it('replays a create request without minting another key or storing plaintext', 
     expect(ApiKey::query()->count())->toBe(1)
         ->and((string) $record->response_body)->not->toContain((string) $secret)
         ->and(data_get($savedBody, 'data.secret'))->toBe($secret);
+});
+
+it('rejects empty and non-JSON saved idempotency responses', function (): void {
+    /** @var TestCase $this */
+    $owner = User::factory()->create();
+    $merchant = apiKeyTestMerchant($owner);
+    $path = '/v1/dashboard/merchants/'.$merchant->public_id.'/api-keys';
+    $requestPayload = ['name' => 'Broken replay', 'livemode' => false, 'key_type' => 'secret'];
+    $canonicalPayloadHash = hash(
+        'sha256',
+        '{"key_type":"secret","livemode":false,"name":"Broken replay","scopes":["*"]}',
+    );
+
+    foreach (['', 'not-json'] as $index => $invalidBody) {
+        $idempotencyKey = 'invalid-saved-response-'.$index;
+        DB::table('api_idempotency_records')->insert([
+            'merchant_id' => $merchant->getKey(),
+            'livemode' => false,
+            'method' => 'POST',
+            'path' => 'v1/dashboard/merchants/'.$merchant->public_id.'/api-keys',
+            'key_digest' => hash('sha256', $idempotencyKey),
+            'payload_hash' => $canonicalPayloadHash,
+            'status' => 'completed',
+            'claim_token' => null,
+            'lease_expires_at' => null,
+            'response_status' => 201,
+            'response_body' => Crypt::encryptString($invalidBody),
+            'expires_at' => now()->addHours(24),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $response = $this->actingAs($owner)
+            ->withHeader('Idempotency-Key', $idempotencyKey)
+            ->postJson($path, $requestPayload);
+
+        /** @var TestResponse<Response> $response */
+        $response->assertInternalServerError()
+            ->assertJsonPath('error.type', 'api_error')
+            ->assertJsonPath('error.code', 'internal_error')
+            ->assertHeader('X-Request-Id');
+    }
+
+    expect(ApiKey::query()->count())->toBe(0);
+});
+
+it('recovers a partial idempotency response with a saved status and body', function (): void {
+    /** @var TestCase $this */
+    $owner = User::factory()->create();
+    $merchant = apiKeyTestMerchant($owner);
+    $path = '/v1/dashboard/merchants/'.$merchant->public_id.'/api-keys';
+    $idempotencyKey = 'partial-saved-response';
+    $payload = ['name' => 'Recovered response', 'livemode' => false, 'key_type' => 'secret'];
+    $body = ['data' => ['id' => 'key_saved-response', 'object' => 'api_key']];
+
+    DB::table('api_idempotency_records')->insert([
+        'merchant_id' => $merchant->getKey(),
+        'livemode' => false,
+        'method' => 'POST',
+        'path' => 'v1/dashboard/merchants/'.$merchant->public_id.'/api-keys',
+        'key_digest' => hash('sha256', $idempotencyKey),
+        'payload_hash' => hash(
+            'sha256',
+            '{"key_type":"secret","livemode":false,"name":"Recovered response","scopes":["*"]}',
+        ),
+        'status' => 'in_progress',
+        'claim_token' => (string) Str::uuid(),
+        'lease_expires_at' => now()->subSecond(),
+        'response_status' => 201,
+        'response_body' => Crypt::encryptString(json_encode($body, JSON_THROW_ON_ERROR)),
+        'expires_at' => now()->addHours(24),
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+
+    $response = $this->actingAs($owner)
+        ->withHeader('Idempotency-Key', $idempotencyKey)
+        ->postJson($path, $payload);
+
+    /** @var TestResponse<Response> $response */
+    $response->assertCreated()
+        ->assertHeader('Idempotent-Replayed', 'true')
+        ->assertHeader('X-Request-Id')
+        ->assertJsonPath('data.id', 'key_saved-response');
+
+    expect(ApiKey::query()->count())->toBe(0)
+        ->and(DB::table('api_idempotency_records')->value('status'))->toBe('completed');
 });
 
 it('rejects an idempotency key reused with a different payload', function (): void {
@@ -491,6 +617,95 @@ it('creates one key when matching requests race on the same idempotency key', fu
     DB::table('users')->where('id', $owner->getKey())->delete();
 });
 
+it('returns an in-progress conflict while a matching idempotent operation is running', function (): void {
+    /** @var TestCase $this */
+    $owner = User::factory()->create();
+    $merchant = apiKeyTestMerchant($owner);
+    commitApiKeyFixtureTransaction();
+
+    $directory = sys_get_temp_dir().DIRECTORY_SEPARATOR.'paymesh-api-key-in-progress-'.Str::random(16);
+    mkdir($directory);
+    $startRelease = $directory.DIRECTORY_SEPARATOR.'start-release';
+    $operationStarted = $directory.DIRECTORY_SEPARATOR.'operation-started';
+    $operationRelease = $directory.DIRECTORY_SEPARATOR.'operation-release';
+    $ready = $directory.DIRECTORY_SEPARATOR.'ready';
+    $payload = json_encode([
+        'name' => 'Held key',
+        'livemode' => false,
+        'key_type' => 'secret',
+        'scopes' => ['*'],
+    ], JSON_THROW_ON_ERROR);
+    $worker = new Process([
+        PHP_BINARY,
+        __DIR__.'/../Support/run_api_key_idempotency_action.php',
+        (string) $owner->getKey(),
+        $merchant->public_id,
+        'parallel-held-create',
+        $payload,
+        $ready,
+        $startRelease,
+        $operationStarted,
+        $operationRelease,
+    ]);
+    $worker->setTimeout(60);
+
+    try {
+        $worker->start();
+        while (! file_exists($ready) && $worker->isRunning()) {
+            usleep(1000);
+        }
+        if (! file_exists($ready)) {
+            throw new RuntimeException($worker->getErrorOutput().$worker->getOutput());
+        }
+
+        touch($startRelease);
+        while (! file_exists($operationStarted) && $worker->isRunning()) {
+            usleep(1000);
+        }
+        if (! file_exists($operationStarted)) {
+            throw new RuntimeException($worker->getErrorOutput().$worker->getOutput());
+        }
+
+        $concurrent = $this->actingAs($owner)
+            ->withHeader('Idempotency-Key', 'parallel-held-create')
+            ->postJson(
+                '/v1/dashboard/merchants/'.$merchant->public_id.'/api-keys',
+                ['name' => 'Held key', 'livemode' => false, 'key_type' => 'secret'],
+            );
+
+        /** @var TestResponse<Response> $concurrent */
+        $concurrent->assertConflict()
+            ->assertJsonPath('error.type', 'idempotency_error')
+            ->assertJsonPath('error.code', 'idempotency_key_in_progress')
+            ->assertHeader('X-Request-Id');
+
+        touch($operationRelease);
+        $worker->wait();
+        if (! $worker->isSuccessful()) {
+            throw new RuntimeException($worker->getErrorOutput().$worker->getOutput());
+        }
+    } finally {
+        if (! file_exists($operationRelease)) {
+            touch($operationRelease);
+        }
+        if ($worker->isRunning()) {
+            $worker->wait();
+        }
+        foreach ([$startRelease, $operationStarted, $operationRelease, $ready] as $path) {
+            @unlink($path);
+        }
+        @rmdir($directory);
+    }
+
+    expect(DB::table('api_keys')->where('merchant_id', $merchant->getKey())->count())->toBe(1);
+
+    DB::table('api_idempotency_records')->where('merchant_id', $merchant->getKey())->delete();
+    DB::table('api_keys')->where('merchant_id', $merchant->getKey())->delete();
+    DB::table('merchant_user')->where('merchant_id', $merchant->getKey())->delete();
+    DB::table('merchants')->where('id', $merchant->getKey())->delete();
+    DB::table('users')->where('id', $owner->getKey())->delete();
+});
+
 function commitApiKeyFixtureTransaction(): void
 {
     $connection = DB::connection();
@@ -602,6 +817,30 @@ it('lists keys with stable internal ID tie-breaking and public ID cursors', func
     expect($previous->json('data.0.id'))->toBe($keys[2]->public_id);
 });
 
+it('sets has_more for ending_before pages with additional newer keys', function (): void {
+    /** @var TestCase $this */
+    $owner = User::factory()->create();
+    $merchant = apiKeyTestMerchant($owner);
+    $keys = [];
+
+    foreach (['sk_test_ending-before-0001', 'sk_test_ending-before-0002', 'sk_test_ending-before-0003'] as $secret) {
+        $keys[] = apiKeyTestRecord($merchant, $owner, $secret);
+    }
+
+    ApiKey::query()->whereIn('id', collect($keys)->map(
+        static fn (ApiKey $apiKey): int => (int) $apiKey->getKey(),
+    ))->update(['created_at' => '2027-01-01 00:00:00']);
+
+    $response = $this->actingAs($owner)->getJson(
+        '/v1/dashboard/merchants/'.$merchant->public_id.'/api-keys?limit=1&ending_before='.$keys[0]->public_id,
+    );
+
+    /** @var TestResponse<Response> $response */
+    $response->assertOk()
+        ->assertJsonPath('has_more', true)
+        ->assertJsonPath('data.0.id', $keys[1]->public_id);
+});
+
 it('returns a D-012 invalid cursor error for an unknown API key cursor', function (): void {
     /** @var TestCase $this */
     $owner = User::factory()->create();
@@ -656,6 +895,35 @@ it('authenticates all matching prefix candidates with the configured pepper', fu
     expect($first->lookup_prefix)->toBe($matching->lookup_prefix)
         ->and($first->last_four)->toBe($matching->last_four)
         ->and($refreshedKey->last_used_at)->not->toBeNull();
+});
+
+it('skips an API key candidate whose pepper version is not configured', function (): void {
+    /** @var TestCase $this */
+    $owner = User::factory()->create();
+    $merchant = apiKeyTestMerchant($owner);
+    $first = apiKeyTestRecord($merchant, $owner, 'sk_test_missing-pepper-4242');
+    DB::table('api_keys')->where('id', $first->getKey())->update(['pepper_version' => 'retired-v0']);
+    $matching = apiKeyTestRecord($merchant, $owner, 'sk_test_valid-pepper-4242');
+    $contexts = [];
+    Event::listen(MessageLogged::class, static function (MessageLogged $event) use (&$contexts): void {
+        if ($event->message === 'api_key.pepper_version_missing') {
+            $contexts[] = $event->context;
+        }
+    });
+
+    $response = $this->getJson('/v1/__test/api-key-auth?livemode=false', [
+        'Authorization' => 'Bearer sk_test_valid-pepper-4242',
+    ]);
+
+    /** @var TestResponse<Response> $response */
+    $response->assertOk()->assertJsonPath('key_id', $matching->public_id);
+    expect($contexts)->toHaveCount(1)
+        ->and($contexts[0])->toMatchArray([
+            'key_public_id' => $first->public_id,
+            'pepper_version' => 'retired-v0',
+        ])
+        ->and(json_encode($contexts[0], JSON_THROW_ON_ERROR))
+        ->not->toContain('sk_test_valid-pepper-4242');
 });
 
 it('verifies existing keys with their recorded pepper version', function (): void {

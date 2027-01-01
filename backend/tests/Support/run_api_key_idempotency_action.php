@@ -6,7 +6,7 @@ use App\Http\Resources\Dashboard\ApiKeyResource;
 use App\Models\Merchant;
 use App\Models\User;
 use App\Services\ApiKeys\ApiKeyService;
-use App\Services\Dashboard\IdempotencyService;
+use App\Services\ApiKeys\IdempotencyService;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -26,6 +26,8 @@ $idempotencyKey = $argv[3];
 $payload = json_decode($argv[4], true, 512, JSON_THROW_ON_ERROR);
 $readyPath = $argv[5];
 $releasePath = $argv[6];
+$operationStartedPath = $argv[7] ?? null;
+$operationReleasePath = $argv[8] ?? null;
 
 config([
     'api_keys.current_pepper_version' => 'v1',
@@ -56,8 +58,23 @@ try {
         $payload,
         $request->method(),
         $request->path(),
-        function () use ($actor, $merchant, $payload, $request): JsonResponse {
-            usleep(100_000);
+        function () use (
+            $actor,
+            $merchant,
+            $payload,
+            $request,
+            $operationStartedPath,
+            $operationReleasePath,
+        ): JsonResponse {
+            if (is_string($operationStartedPath) && is_string($operationReleasePath)) {
+                file_put_contents($operationStartedPath, 'started');
+                while (! file_exists($operationReleasePath)) {
+                    usleep(1000);
+                }
+            } else {
+                usleep(100_000);
+            }
+
             $created = app(ApiKeyService::class)->create($actor, $merchant, $payload);
 
             return response()->json([

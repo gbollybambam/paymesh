@@ -11,7 +11,7 @@ use App\Http\Requests\Dashboard\RotateApiKeyRequest;
 use App\Http\Resources\Dashboard\ApiKeyResource;
 use App\Models\User;
 use App\Services\ApiKeys\ApiKeyService;
-use App\Services\Dashboard\IdempotencyService;
+use App\Services\ApiKeys\IdempotencyService;
 use App\Services\Dashboard\MerchantTenantResolver;
 use Illuminate\Auth\AuthenticationException;
 use Illuminate\Http\JsonResponse;

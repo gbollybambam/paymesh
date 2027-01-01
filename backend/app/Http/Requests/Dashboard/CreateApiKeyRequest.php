@@ -35,7 +35,7 @@ class CreateApiKeyRequest extends FormRequest
                 'min:1',
                 'prohibited_if:key_type,secret',
             ],
-            'scopes.*' => ['string', 'distinct'],
+            'scopes.*' => ['string', 'distinct', Rule::in(['payments:read', 'payments:write'])],
             'idempotency_key' => ['required', 'string', 'max:255'],
         ];
     }

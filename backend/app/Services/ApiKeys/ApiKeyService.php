@@ -15,6 +15,7 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use LogicException;
 
@@ -199,7 +200,19 @@ class ApiKeyService
         $matchedKey = null;
 
         foreach ($candidates as $candidate) {
-            $expectedHash = hash_hmac('sha256', $secret, $this->pepper($candidate->pepper_version));
+            $peppers = config('api_keys.peppers');
+            $pepper = is_array($peppers) ? ($peppers[$candidate->pepper_version] ?? null) : null;
+
+            if (! is_string($pepper) || $pepper === '') {
+                Log::error('api_key.pepper_version_missing', [
+                    'key_public_id' => $candidate->public_id,
+                    'pepper_version' => $candidate->pepper_version,
+                ]);
+
+                continue;
+            }
+
+            $expectedHash = hash_hmac('sha256', $secret, $pepper);
             $matches = hash_equals($candidate->secret_hash, $expectedHash);
 
             if ($matches && $matchedKey === null) {

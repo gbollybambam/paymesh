@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace App\Services\Dashboard;
+namespace App\Services\ApiKeys;
 
 use App\Exceptions\MerchantOperationConflict;
 use App\Models\Merchant;
@@ -126,7 +126,7 @@ class IdempotencyService
                 'updated_at' => $now,
             ]);
 
-            $record = $this->query($scope)->lockForUpdate()->first();
+            $record = $this->query($scope)->first();
 
             if ($record === null) {
                 throw new LogicException('The API idempotency claim could not be created.');
@@ -136,55 +136,92 @@ class IdempotencyService
                 return ['status' => 'owner', 'claim_token' => $claimToken];
             }
 
-            if (! is_string($record->expires_at) || Carbon::parse($record->expires_at)->lessThanOrEqualTo($now)) {
-                $this->query($scope)->update([
-                    'payload_hash' => $payloadHash,
-                    'status' => 'in_progress',
-                    'claim_token' => $claimToken,
-                    'lease_expires_at' => $now->copy()->addSeconds(30),
-                    'response_status' => null,
-                    'response_body' => null,
-                    'expires_at' => $now->copy()->addHours(24),
-                    'created_at' => $now,
-                    'updated_at' => $now,
-                ]);
+            if (is_string($record->expires_at) && Carbon::parse($record->expires_at)->greaterThan($now)) {
+                if (! is_string($record->payload_hash) || ! hash_equals($record->payload_hash, $payloadHash)) {
+                    throw $this->mismatchConflict();
+                }
 
-                return ['status' => 'owner', 'claim_token' => $claimToken];
+                if ($record->status === 'completed') {
+                    return $this->completedClaim($record);
+                }
+
+                if (is_string($record->response_body) && is_numeric($record->response_status)) {
+                    return $this->recoverClaim($scope, $payloadHash, $claimToken, $now);
+                }
+
+                if (is_string($record->lease_expires_at)
+                    && Carbon::parse($record->lease_expires_at)->greaterThan($now)) {
+                    throw $this->inProgressConflict();
+                }
             }
 
-            if (! is_string($record->payload_hash) || ! hash_equals($record->payload_hash, $payloadHash)) {
-                throw $this->mismatchConflict();
-            }
+            return $this->recoverClaim($scope, $payloadHash, $claimToken, $now);
+        });
+    }
 
-            if ($record->status === 'completed') {
-                return $this->completedClaim($record);
-            }
+    /**
+     * @param  array{merchant_id: int, livemode: bool, method: string, path: string, key_digest: string}  $scope
+     * @return array{status: 'owner', claim_token: string}|array{status: 'replay', response_body: string, response_status: int}
+     */
+    private function recoverClaim(array $scope, string $payloadHash, string $claimToken, Carbon $now): array
+    {
+        $record = $this->query($scope)->lockForUpdate()->first();
 
-            if (is_string($record->response_body)
-                && is_numeric($record->response_status)) {
-                $this->query($scope)->update([
-                    'status' => 'completed',
-                    'claim_token' => null,
-                    'lease_expires_at' => null,
-                    'updated_at' => $now,
-                ]);
+        if ($record === null) {
+            throw new LogicException('The API idempotency claim could not be loaded.');
+        }
 
-                return $this->completedClaim($record);
-            }
+        if (is_string($record->claim_token) && hash_equals($record->claim_token, $claimToken)) {
+            return ['status' => 'owner', 'claim_token' => $claimToken];
+        }
 
-            if (is_string($record->lease_expires_at)
-                && Carbon::parse($record->lease_expires_at)->greaterThan($now)) {
-                throw $this->inProgressConflict();
-            }
-
+        if (! is_string($record->expires_at) || Carbon::parse($record->expires_at)->lessThanOrEqualTo($now)) {
             $this->query($scope)->update([
+                'payload_hash' => $payloadHash,
+                'status' => 'in_progress',
                 'claim_token' => $claimToken,
                 'lease_expires_at' => $now->copy()->addSeconds(30),
+                'response_status' => null,
+                'response_body' => null,
+                'expires_at' => $now->copy()->addHours(24),
+                'created_at' => $now,
                 'updated_at' => $now,
             ]);
 
             return ['status' => 'owner', 'claim_token' => $claimToken];
-        });
+        }
+
+        if (! is_string($record->payload_hash) || ! hash_equals($record->payload_hash, $payloadHash)) {
+            throw $this->mismatchConflict();
+        }
+
+        if ($record->status === 'completed') {
+            return $this->completedClaim($record);
+        }
+
+        if (is_string($record->response_body) && is_numeric($record->response_status)) {
+            $this->query($scope)->update([
+                'status' => 'completed',
+                'claim_token' => null,
+                'lease_expires_at' => null,
+                'updated_at' => $now,
+            ]);
+
+            return $this->completedClaim($record);
+        }
+
+        if (is_string($record->lease_expires_at)
+            && Carbon::parse($record->lease_expires_at)->greaterThan($now)) {
+            throw $this->inProgressConflict();
+        }
+
+        $this->query($scope)->update([
+            'claim_token' => $claimToken,
+            'lease_expires_at' => $now->copy()->addSeconds(30),
+            'updated_at' => $now,
+        ]);
+
+        return ['status' => 'owner', 'claim_token' => $claimToken];
     }
 
     /**
@@ -205,7 +242,13 @@ class IdempotencyService
 
     private function replay(string $encryptedBody, int $status): JsonResponse
     {
-        $body = json_decode(Crypt::decryptString($encryptedBody), true, 512, JSON_THROW_ON_ERROR);
+        $decryptedBody = Crypt::decryptString($encryptedBody);
+
+        try {
+            $body = json_decode($decryptedBody, true, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException $exception) {
+            throw new LogicException('The saved API idempotency response is invalid.', 0, $exception);
+        }
 
         if (! is_array($body)) {
             throw new LogicException('The saved API idempotency response is invalid.');
