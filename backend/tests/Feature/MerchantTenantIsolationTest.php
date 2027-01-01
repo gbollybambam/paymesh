@@ -10,6 +10,7 @@ use Illuminate\Http\Response;
 use Illuminate\Log\Events\MessageLogged;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Testing\TestResponse;
 use Tests\TestCase;
 
@@ -466,6 +467,8 @@ it('logs access-control denials with structured request context', function (): v
     });
     $actor = User::factory()->create();
     $merchant = merchantWithRole(User::factory()->create(), MerchantRole::Owner);
+    $limiterKey = 'dashboard-reads:'.$actor->getAuthIdentifier();
+    RateLimiter::clear(md5('dashboard-reads'.$limiterKey));
 
     $response = $this->actingAs($actor)
         ->getJson('/v1/dashboard/merchants/'.$merchant->public_id.'/team');

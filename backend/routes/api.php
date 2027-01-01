@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Http\Controllers\Dashboard\ApiKeyController;
 use App\Http\Controllers\Dashboard\AuthController;
 use App\Http\Controllers\Dashboard\MerchantController;
 use App\Http\Controllers\Dashboard\MerchantInvitationController;
@@ -33,6 +34,21 @@ Route::prefix('dashboard/auth')->name('dashboard.auth.')->group(function (): voi
 });
 
 Route::middleware('auth:sanctum')->prefix('dashboard')->name('dashboard.')->group(function (): void {
+    Route::prefix('merchants/{merchant}/api-keys')->name('merchants.api-keys.')->group(function (): void {
+        Route::get('/', [ApiKeyController::class, 'index'])
+            ->middleware('throttle:api-key-traffic')
+            ->name('index');
+        Route::post('/', [ApiKeyController::class, 'store'])
+            ->middleware('throttle:dashboard-api-key-mutations')
+            ->name('store');
+        Route::delete('/{api_key}', [ApiKeyController::class, 'destroy'])
+            ->middleware('throttle:dashboard-api-key-mutations')
+            ->name('destroy');
+        Route::post('/{api_key}/rotate', [ApiKeyController::class, 'rotate'])
+            ->middleware('throttle:dashboard-api-key-mutations')
+            ->name('rotate');
+    });
+
     Route::get('/merchants', [MerchantController::class, 'index'])
         ->middleware('throttle:dashboard-reads')
         ->name('merchants.index');

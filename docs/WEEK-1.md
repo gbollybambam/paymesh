@@ -856,3 +856,272 @@ For invite acceptance, authorize identity/account, check accepted/expired/member
 The worker decrypts and sends the staged token outside its transaction; retries reuse it and success/terminal failure scrub its ciphertext.
 Apply the route-specific user/merchant/invitation/IP throttles and preserve D-012, Retry-After, and X-Request-Id responses.
 ```
+
+# Week 1 — T6: API keys and `/v1` key authentication
+
+## Scope and completion criteria
+
+This note records the T6 key-management and authentication work, its approved contracts, persistence and recovery behavior, tests, validation, and remaining confirmations. T6 builds on the T5 merchant membership and `manageApiKeys` policy; it does not change T1-T5 behavior.
+
+T6's requested outcome was:
+
+1. Let authorized merchant owners, admins, and developers create, list, revoke, and rotate API keys.
+2. Reveal a new key only in its successful create or rotate response; never return it from later reads, list, or revoke.
+3. Store only an HMAC-SHA256 digest, its pepper version, and non-secret lookup data for authentication.
+4. Enforce strict test/live separation and fail-closed route-scope checks on `/v1` key-authenticated requests.
+5. Support cursor-paginated key lists with stable ordering and D-012 errors.
+6. Make key create and rotate idempotent, including safe replay of the encrypted one-time-secret response.
+7. Rate-limit failed key authentication, key-management mutations, and key/list traffic with D-012 responses.
+8. Audit rejected credentials without logging raw keys or key hashes.
+
+## Decisions
+
+| Topic | Decision | Detail |
+| --- | --- | --- |
+| Secret-key prefixes | Mode-explicit prefixes | Full keys use `sk_test_` / `sk_live_`; restricted keys use `rk_test_` / `rk_live_`. Key records use public `key_...` IDs. |
+| Secret generation and storage | One-time plaintext reveal; HMAC at rest | Generate 32 random bytes, encode as base64url, and prepend the mode/type prefix. Persist only the HMAC-SHA256 digest, pepper version, lookup prefix, and last four characters. |
+| Pepper rotation | Version every stored digest | New keys use the configured current pepper version. Authentication looks up the candidate's recorded version. Keep old version secrets configured while keys using them remain valid. |
+| Full versus restricted scopes | Full keys have `*`; restricted scopes are explicit | Full secret-key requests omit `scopes` and receive `['*']`. Restricted keys require at least one supported scope; currently supported values are `payments:read` and `payments:write`. Restricted keys cannot request `*`. |
+| Test/live separation | Strict match, fail closed | Resolve livemode from a route resource carrying a `livemode` attribute or from request input. Missing/invalid context is rejected; a mode mismatch is forbidden. |
+| Live-key policy | Owners can create live keys immediately | T6 adds no KYC/approval gate. A future live-key policy hook is recorded in `docs/LATER.md`. |
+| Rotation | 24-hour overlap by default, immediate revocation on compromise | Normal rotation sets the old key's expiry to now plus 24 hours, except it preserves an earlier expiry. Immediate rotation revokes the old key. Revoked or expired keys cannot be rotated. |
+| Idempotency | PostgreSQL record scoped to merchant, mode, method, and path | Store a digest of the `Idempotency-Key`, canonical payload hash, status, claim/lease data, response status, and encrypted response. Retention is 24 hours; in-progress lease is 30 seconds. |
+| Idempotency atomicity | Keep key operation and saved response atomic | The selected behavior keeps key mint/rotation and encrypted response persistence in the same database transaction. This prevents committing a key while losing its only plaintext secret. |
+| Active idempotency conflict reads | Do not lock active rows just to return a conflict | A competing request reads an unexpired claim without waiting for the owner's operation lock, then returns `409 idempotency_key_in_progress`. Stale/partial recovery still takes a short row lock and rechecks the record. |
+| Dashboard throttling | Separate mutation and read/traffic buckets | Create/rotate/revoke use merchant + actor identity. The key-list route uses `api-key-traffic`, whose dashboard fallback is keyed by merchant + actor. |
+| IP allowlists | Deferred | Future enforcement must resolve client IP only through explicitly trusted proxy CIDRs; arbitrary forwarded headers are not trusted. Recorded in `docs/LATER.md`. |
+| Per-merchant active-key cap | Not implemented | No threshold or cap behavior was specified. Do not invent a limit; defer until product defines the count and how revoked, expired, and rotating keys count. |
+
+These are T6 decisions and do not alter D-012 or D-013 in `research/DECISIONS.md`.
+
+## Route surface and authorization
+
+Laravel mounts `backend/routes/api.php` at `/v1`. The key-management routes are inside the existing Sanctum-authenticated dashboard group:
+
+| Method | Route | Behavior | Limiter |
+| --- | --- | --- | --- |
+| `POST` | `/v1/dashboard/merchants/{merchant}/api-keys` | Create a full or restricted key; requires `Idempotency-Key`; successful response is `201` and includes the new secret once. | `dashboard-api-key-mutations` |
+| `GET` | `/v1/dashboard/merchants/{merchant}/api-keys` | Return key resources without secrets, with `limit`, `starting_after`, `ending_before`, and `has_more`. | `api-key-traffic`, using its dashboard merchant/actor fallback |
+| `DELETE` | `/v1/dashboard/merchants/{merchant}/api-keys/{api_key}` | Revoke immediately; response omits the secret. Repeating revocation is safe. | `dashboard-api-key-mutations` |
+| `POST` | `/v1/dashboard/merchants/{merchant}/api-keys/{api_key}/rotate` | Rotate with overlap by default or immediate cutover; requires `Idempotency-Key`; successful response reveals the replacement secret once. | `dashboard-api-key-mutations` |
+
+`ApiKeyController` resolves the active merchant through `MerchantTenantResolver`, checks `manageApiKeys`, and delegates lifecycle work to `ApiKeyService`. Creation, rotation, and revocation also authorize under the service's merchant lock. T5's role matrix grants API-key management to owners, admins, and developers; viewers are denied.
+
+The list route's limiter name is shared with key-authenticated `/v1` traffic. Its configured fallback distinguishes dashboard traffic by merchant and actor, while authenticated-key traffic is distinguished by merchant and key public ID. No existing dashboard limiter behavior was changed.
+
+## Persistence
+
+`2027_01_01_000001_create_api_keys_and_idempotency_tables.php` creates two PostgreSQL tables.
+
+### `api_keys`
+
+- Internal bigint primary key and unique public `key_...` ID.
+- Merchant foreign key cascades on merchant deletion. `created_by` references `users` with `restrictOnDelete()`.
+- Key name, type (`secret` or `restricted`), boolean `livemode`, scopes JSONB, and timestamps.
+- Non-secret lookup fields: prefix and four-character suffix.
+- `secret_hash` stores the 64-character HMAC-SHA256 hex digest; `pepper_version` identifies the configured HMAC key.
+- Optional `last_used_at`, `expires_at`, and `revoked_at`.
+- A check constraint restricts `key_type` to `secret` and `restricted`.
+- Lookup index on `(lookup_prefix, last_four)` and stable-list index on `(merchant_id, livemode, created_at, id)`.
+
+There is no active-key-count constraint. Secret values and hashes are not included in the API-key resource; only create and rotate construct a resource with the just-generated plaintext secret.
+
+### `api_idempotency_records`
+
+- Merchant and livemode, HTTP method and path, SHA-256 digest of the idempotency key, and canonical request-payload hash.
+- Status, claim token, lease expiry, response status, encrypted response body, 24-hour expiry, and timestamps.
+- Unique scope index on `(merchant_id, livemode, method, path, key_digest)` prevents duplicate records for one idempotency scope.
+- A check constraint permits only `in_progress` and `completed`.
+
+The record stores the encrypted serialized response, not plaintext response content. This allows an authorized replay to return the same create/rotate secret without persisting it in `api_keys`.
+
+## Key creation, lookup, and lifecycle
+
+### Creation and one-time reveal
+
+`CreateApiKeyRequest` validates name, boolean livemode, key type, optional/required scopes by type, and the idempotency header. Scope lists are sorted before hashing so equivalent scope order produces the same canonical payload. Secret keys receive `['*']`; restricted keys must supply an allowlisted scope.
+
+`ApiKeyService::create()` locks the merchant, authorizes `manageApiKeys`, generates the prefixed secret, stores its HMAC and lookup metadata, and returns both the model and plaintext to the controller. The controller serializes the plaintext only in the successful create response. List, revoke, and subsequent resource reads do not carry a secret.
+
+### Secret lookup and pepper versions
+
+`findBySecret()` parses only a recognized static mode/type prefix, then queries by that prefix and the final four characters. It iterates every candidate in stable internal-ID order and verifies HMAC values with `hash_equals`; a prefix/suffix collision does not stop candidate checking at the first mismatch.
+
+If a candidate's `pepper_version` has no corresponding configured secret, the service logs `api_key.pepper_version_missing` with the public key ID and version, then continues to later candidates. It does not log the supplied secret or stored hash. New-key issuance still fails explicitly if the configured current pepper is missing.
+
+### Revocation and rotation
+
+- Revocation locks the merchant and key, sets `revoked_at`, and is safe when repeated.
+- Normal rotation locks the merchant and old key, verifies it is active, and sets its expiration to 24 hours from now unless an existing expiration is sooner. It creates a replacement with the same name, type, mode, and scopes.
+- Immediate rotation marks the old key revoked before creating the replacement within the transaction.
+- Expired or revoked keys are rejected for rotation. Their state is not revived or extended.
+- `recordUse()` uses `Cache::add()` with a one-minute TTL. Only a request that acquires that cache key updates `last_used_at`, avoiding a database write on every authenticated request.
+
+## `/v1` authentication and scope enforcement
+
+`api.key` is the middleware alias for `AuthenticateApiKey`; `api.scope` aliases `EnsureApiKeyScope`. The middleware:
+
+1. Checks the failed-auth IP limiter before lookup.
+2. Reads the Bearer token and resolves all lookup candidates using the configured pepper version and constant-time HMAC comparison.
+3. Rejects invalid, revoked, or expired credentials and logs safe usage metadata.
+4. Resolves the request livemode from a route model with a `livemode` attribute, otherwise from request input.
+5. Fails closed if mode context is absent/invalid, and rejects a key/request mode mismatch.
+6. Sets `api_key`, `api_key_livemode`, and `api_key_merchant` request attributes, throttles `last_used_at` writes, and passes control to the route.
+
+`EnsureApiKeyScope` requires at least one declared route scope and denies missing key attributes, empty scopes, or a key without the required scope. `*` grants a full key's route access; restricted creation rejects it.
+
+No production payment/resource endpoints were present to attach these aliases to during T6. Middleware and scope enforcement are exercised through test-only `/v1/__test/...` routes; future `/v1` resource routes must attach the key, scope, and traffic middleware explicitly.
+
+## Cursor pagination and errors
+
+API-key lists order by `created_at DESC, id DESC`; internal ID is the deterministic tie-breaker. Public `key_...` IDs are used as cursors. `starting_after` walks toward older entries; `ending_before` walks toward newer entries and reverses the selected page back to response order. Both cursor parameters are mutually exclusive. The limit defaults to 20 and is bounded from 1 to 100.
+
+Unknown cursors raise `InvalidApiCursor` and render the D-012 `400 invalid_request_error` envelope with `code: invalid_cursor` and the corresponding cursor parameter. The `ending_before` test covers `has_more: true` when more newer results remain beyond the returned page.
+
+`RequestId` is prepended in `bootstrap/app.php`. It assigns a request ID attribute, logs the ID, and adds `X-Request-Id` to responses, including API-key errors and replay responses. Throttled responses retain `Retry-After` and use the D-012 `429 rate_limit_error` envelope.
+
+## Idempotency behavior and latest recovery hardening
+
+Create and rotate require `Idempotency-Key`. The service scopes a key by merchant, livemode, method, and path; it stores only the SHA-256 digest of the supplied idempotency key. A canonical payload hash rejects reuse with a different payload as `409 idempotency_key_mismatch`.
+
+The lifecycle is:
+
+1. Insert or find an `in_progress` claim with a random claim token, a 30-second lease, and 24-hour retention.
+2. For the owning request, lock the idempotency record and verify token and payload.
+3. Execute key create/rotation and persist the encrypted serialized response plus status as `completed` in the same transaction.
+4. For a completed matching request, decrypt and validate the saved JSON, return the recorded status/body, and set `Idempotent-Replayed: true`.
+5. For a live matching claim, return `409 idempotency_key_in_progress`; different payloads return the mismatch conflict.
+6. Recover stale claims only after re-locking and rechecking the record. If a valid response body and status were partially saved, promote them to completed only when the lease is no longer active.
+
+The latest T6 follow-up reordered `recoverClaim()`: after claim-token, expiry, and payload checks, it returns an already-completed record first, then rejects an active lease, and only then promotes a partial response. This prevents an active worker's partial fields from being replayed prematurely. The focused test first proves that a live lease remains `in_progress`, then expires the lease and proves recovery replays the saved response.
+
+The operation and saved response remain atomic by the selected decision. Moving the callback outside the transaction without durable outcome/reconciliation support could commit a key and lose its one-time plaintext response, then allow a stale retry to mint another key. The active-claim read path is non-locking so a concurrent requester can receive its 409 without waiting on the owner's transaction.
+
+Empty or non-JSON decrypted response bodies fail closed through the sanitized API error path; they are not treated as a successful response or silently replaced by a new operation.
+
+## Rate limits and audit metadata
+
+| Limiter | Limit and identity | Applied to |
+| --- | --- | --- |
+| `api-key-auth-failures` | 5/minute per client IP | Invalid, revoked, or expired credentials and livemode mismatches |
+| `dashboard-api-key-mutations` | 10/hour per merchant + actor | Create, rotate, and revoke |
+| `api-key-traffic` | 60/minute per merchant + authenticated key; dashboard fallback 60/minute per merchant + actor | Key-authenticated API traffic and dashboard key listing |
+
+Authentication failure logs include key public ID when known, merchant public ID when known, livemode, request ID, route/action, UTC timestamp, and a reason. Raw keys and hashes are excluded. Missing/invalid livemode context currently raises a validation error before `recordFailure()` and does not create a dedicated `api_key.authentication_failed` event or increment the failed-auth bucket; the general request-ID middleware still logs the request ID.
+
+### Named limiter cache keys in feature tests
+
+The merchant-team `GET /v1/dashboard/merchants/{merchant}/team` route uses `throttle:dashboard-reads`. Its named limit is configured with the logical key `dashboard-reads:{userId}`, but Laravel's named throttle middleware hashes the limiter name concatenated with that key before storing it. The actual rate-limit bucket is therefore `md5('dashboard-reads' . 'dashboard-reads:{userId}')`; clearing only the unhashed logical key leaves the bucket untouched.
+
+CI and `phpunit.xml` configure `CACHE_STORE=redis`, and no separate `cache.limiter` store is configured, so the rate limiter uses Redis. Flushing or selecting the array cache does not clear that Redis bucket. `MerchantTenantIsolationTest` now clears the actual hashed bucket through the `RateLimiter` instance before making its access-denial request. This is test-only isolation; it does not change the production limiter or the 60-requests-per-minute assertion in `DashboardRateLimitTest`.
+
+## Test coverage added
+
+`backend/tests/Feature/ApiKeyTest.php` contains 31 API-key feature tests. PostgreSQL is used through the Docker `app` service, and the concurrency cases use separate processes/connections where needed.
+
+### Creation, permissions, and replay
+
+1. **`creates a full key and reveals its secret only in the create response`** — checks prefix, hash-at-rest, one-time response field, and secret-free later reads.
+2. **`requires explicit scopes when creating a restricted key`** — rejects absent scopes and accepts a supported read scope.
+3. **`accepts supported restricted scopes and rejects unsupported scopes and wildcard`** — accepts `payments:write`, rejects unknown values and `*` for restricted keys.
+4. **`allows owners to create live keys without a KYC gate`** — documents the approved no-gate T6 policy.
+5. **`applies the existing API key management roles`** — allows owner/admin/developer and denies viewer.
+6. **`replays a create request without minting another key or storing plaintext`** — confirms encrypted persistence, replay marker, stable resource/secret, and fresh request ID.
+7. **`rejects empty and non-JSON saved idempotency responses`** — checks fail-closed handling for corrupt decrypted replay bodies.
+8. **`recovers a partial idempotency response with a saved status and body`** — verifies active-lease 409 without promotion, then stale-lease recovery and replay.
+9. **`rejects an idempotency key reused with a different payload`** — returns `idempotency_key_mismatch` without a second key.
+10. **`replays a rotation request without creating another replacement key`** — checks encrypted replay of the replacement secret and no duplicate rotation.
+11. **`rejects an in-progress idempotency key and recovers a stale claim`** — rejects a current claim and permits stale-lease recovery.
+12. **`creates one key when matching requests race on the same idempotency key`** — separate workers produce one key under concurrent same-key requests.
+13. **`returns an in-progress conflict while a matching idempotent operation is running`** — a held operation returns 409 to a concurrent request and creates one key.
+
+### Lifecycle and cursor pagination
+
+14. **`rotates a key with a 24-hour overlap and rejects expired or revoked keys`** — checks expiry, immediate state, and inactive-key rejection.
+15. **`revokes a key immediately and keeps repeated revocation safe`** — verifies idempotent revocation and subsequent auth rejection.
+16. **`lists keys with stable internal ID tie-breaking and public ID cursors`** — covers stable ordering and both cursor directions.
+17. **`sets has_more for ending_before pages with additional newer keys`** — verifies the backward-page `has_more` case.
+18. **`returns a D-012 invalid cursor error for an unknown API key cursor`** — checks `invalid_cursor`, parameter, and request ID.
+19. **`rejects conflicting API key cursors and invalid list limits`** — checks mutually exclusive cursors and the limit ceiling.
+
+### Authentication and scopes
+
+20. **`authenticates all matching prefix candidates with the configured pepper`** — exercises prefix/last-four collisions and verifies the matching candidate.
+21. **`skips an API key candidate whose pepper version is not configured`** — verifies safe error logging, continuation, and successful later candidate matching.
+22. **`verifies existing keys with their recorded pepper version`** — authenticates a key using a non-current configured version.
+23. **`rejects mode mismatches and unresolved livemode context`** — checks strict separation and fail-closed missing context.
+24. **`resolves livemode from the request body on collection routes`** — exercises request-body mode resolution.
+25. **`fails closed when the key does not have the route scope`** — allows a declared scope and rejects missing scope.
+26. **`audits invalid expired and revoked keys without logging credentials or hashes`** — verifies safe audit fields for invalid/inactive secrets.
+
+### Throttling and usage writes
+
+27. **`limits failed API key authentication by IP and returns retry and request IDs`** — checks D-012 `429`, `Retry-After`, and `X-Request-Id`.
+28. **`limits dashboard API key mutations per merchant and actor`** — checks mutation identity, limit, and isolation.
+29. **`limits dashboard key lists per merchant and actor`** — checks list throttling and merchant separation.
+30. **`limits API key-authenticated traffic per key and merchant`** — checks per-key traffic isolation.
+31. **`does not update last_used_at on every concurrent key-authenticated request`** — verifies the one-minute cache gate.
+
+No live payment provider or external API is called by these tests.
+
+## Files changed for T6
+
+### API-key implementation
+
+- `backend/database/migrations/2027_01_01_000001_create_api_keys_and_idempotency_tables.php` — key and idempotency persistence, indexes, foreign keys, and checks.
+- `backend/app/Models/ApiKey.php` — relations, scopes, and casts including boolean `livemode`.
+- `backend/config/api_keys.php` and `backend/.env.example` — current pepper version and environment-provided pepper values; actual pepper secrets are not documented here.
+- `backend/app/Services/ApiKeys/ApiKeyService.php` — mint, lookup, constant-time verification, lifecycle transactions, cursor ordering, and last-use throttling.
+- `backend/app/Services/ApiKeys/IdempotencyService.php` — claim/replay lifecycle, conflict handling, encryption, partial-response recovery, and JSON validation.
+- `backend/app/Http/Controllers/Dashboard/ApiKeyController.php` — endpoint orchestration and one-time secret response.
+- `backend/app/Http/Requests/Dashboard/ApiKeyListRequest.php`, `CreateApiKeyRequest.php`, and `RotateApiKeyRequest.php` — input and scope validation.
+- `backend/app/Http/Resources/Dashboard/ApiKeyResource.php` — secret-free resource shape with optional secret only for create/rotate.
+- `backend/app/Http/Middleware/AuthenticateApiKey.php` and `EnsureApiKeyScope.php` — Bearer auth, mode/lifecycle checks, audit metadata, and fail-closed scope enforcement.
+- `backend/app/Exceptions/InvalidApiCursor.php` — D-012 invalid-cursor mapping.
+- `backend/routes/api.php`, `backend/bootstrap/app.php`, and `backend/app/Providers/AppServiceProvider.php` — routes, middleware aliases, exception/rate-limit integration.
+
+### Tests and deferrals
+
+- `backend/tests/Feature/ApiKeyTest.php` — lifecycle, idempotency, collision, mode/scope, audit, pagination, rate, and concurrency cases.
+- `backend/tests/Support/run_api_key_idempotency_action.php` — separate-process concurrency worker.
+- `docs/LATER.md` — defers trusted-proxy-aware API-key IP allowlists and adds a future live-key KYC/approval policy hook.
+
+## Validation and current state
+
+All PHP checks were run inside the Docker `app` service.
+
+| Command or check | Result |
+| --- | --- |
+| `docker compose exec app php vendor/bin/pest` | Passed after the `recoverClaim()` ordering and named-limiter test-isolation follow-ups: 151 tests, 1,164 assertions. |
+| `docker compose exec app php vendor/bin/pest tests/Feature/ApiKeyTest.php` | Passed after the latest follow-up: 31 tests, 346 assertions. |
+| `docker compose exec app php -d memory_limit=512M vendor/bin/phpstan analyse` | Passed after the latest follow-up: `[OK] No errors`. |
+| `docker compose exec app php vendor/bin/pint --test app/Services/ApiKeys/IdempotencyService.php tests/Feature/ApiKeyTest.php` | Passed after the latest follow-up: both touched PHP files are formatted. |
+| `git diff --check` | Passed after the latest follow-up with no output. |
+
+The full Pest suite was rerun after the active-lease recovery-order and named-limiter isolation fixes. PHPStan, Pint, and the focused API-key suite results above predate only the later test-isolation and documentation changes.
+
+## Remaining confirmations and not tested
+
+- **Transaction duration:** The selected A decision keeps the key operation and encrypted response in one transaction to avoid an orphaned key, lost one-time secret, or duplicate mint after a crash. A future change that moves operations outside this transaction needs an approved durable outcome/reconciliation design.
+- **Missing-livemode telemetry:** Missing mode context is a validation failure but is not separately logged/rate-counted by `AuthenticateApiKey`. Decide whether this context error needs a dedicated audit event or should remain distinct from credential failures.
+- **Per-merchant active-key cap:** No cap is currently enforced. Define a product limit and whether expired, revoked, and grace-period keys count before adding one; deferring avoids an invented threshold.
+- **Production resource routes:** T6 installs the middleware aliases but there were no production payment/resource routes to protect yet. Test-only routes verify authentication, mode, and scopes; future `/v1` business routes still need explicit middleware.
+- **IP allowlists:** Not implemented; trusted proxy CIDR configuration and forwarded-header handling remain deferred in `docs/LATER.md`.
+- **Live-key KYC/approval gating:** Not implemented by design; owners can issue live keys until a future policy hook is specified.
+- No live provider/API integration, deployment migration against production data, or load test was performed.
+
+## Pseudocode walkthrough
+
+```text
+Dashboard actor authenticates with Sanctum and resolves a merchant by public ID.
+Authorize manageApiKeys for the actor and merchant.
+For create/rotate, claim the merchant/mode/method/path/idempotency-key scope and compare canonical payload hashes.
+Replay a completed matching response; reject a mismatched payload or active claim with the appropriate 409.
+For create/rotate, lock the idempotency row, mint/rotate the key in the same transaction, encrypt the response, and mark the claim completed.
+For revoke, lock the merchant and key, mark the key revoked, and return a resource without the secret.
+For authentication, parse the mode/type prefix, query prefix + last four, and hash_equals every candidate using its recorded pepper.
+Log missing pepper mappings safely and continue candidate lookup; reject invalid, expired, revoked, missing-mode, or mode-mismatched credentials.
+Require explicit route scopes and throttle the request; update last_used_at only after the cache interval elapses.
+List resources in deterministic created_at/id order with public key cursors and D-012 errors for invalid cursors.
+Return D-012 error envelopes and preserve Retry-After and X-Request-Id on throttled, failed, and replayed responses.
+```
