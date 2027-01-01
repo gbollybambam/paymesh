@@ -199,6 +199,11 @@ class IdempotencyService
             return $this->completedClaim($record);
         }
 
+        if (is_string($record->lease_expires_at)
+            && Carbon::parse($record->lease_expires_at)->greaterThan($now)) {
+            throw $this->inProgressConflict();
+        }
+
         if (is_string($record->response_body) && is_numeric($record->response_status)) {
             $this->query($scope)->update([
                 'status' => 'completed',
@@ -208,11 +213,6 @@ class IdempotencyService
             ]);
 
             return $this->completedClaim($record);
-        }
-
-        if (is_string($record->lease_expires_at)
-            && Carbon::parse($record->lease_expires_at)->greaterThan($now)) {
-            throw $this->inProgressConflict();
         }
 
         $this->query($scope)->update([

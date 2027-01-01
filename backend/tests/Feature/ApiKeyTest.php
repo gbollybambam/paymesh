@@ -405,13 +405,29 @@ it('recovers a partial idempotency response with a saved status and body', funct
         ),
         'status' => 'in_progress',
         'claim_token' => (string) Str::uuid(),
-        'lease_expires_at' => now()->subSecond(),
+        'lease_expires_at' => now()->addSeconds(30),
         'response_status' => 201,
         'response_body' => Crypt::encryptString(json_encode($body, JSON_THROW_ON_ERROR)),
         'expires_at' => now()->addHours(24),
         'created_at' => now(),
         'updated_at' => now(),
     ]);
+
+    $inProgress = $this->actingAs($owner)
+        ->withHeader('Idempotency-Key', $idempotencyKey)
+        ->postJson($path, $payload);
+
+    /** @var TestResponse<Response> $inProgress */
+    $inProgress->assertConflict()
+        ->assertJsonPath('error.code', 'idempotency_key_in_progress')
+        ->assertHeader('X-Request-Id');
+    expect(DB::table('api_idempotency_records')
+        ->where('key_digest', hash('sha256', $idempotencyKey))
+        ->value('status'))->toBe('in_progress');
+
+    DB::table('api_idempotency_records')
+        ->where('key_digest', hash('sha256', $idempotencyKey))
+        ->update(['lease_expires_at' => now()->subSecond()]);
 
     $response = $this->actingAs($owner)
         ->withHeader('Idempotency-Key', $idempotencyKey)
