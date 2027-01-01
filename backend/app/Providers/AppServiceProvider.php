@@ -10,7 +10,6 @@ use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
-use Illuminate\Support\Str;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -28,7 +27,7 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         RateLimiter::for('dashboard-login', static function (Request $request): Limit {
-            $email = Str::lower(trim((string) $request->input('email')));
+            $email = mb_strtolower(trim((string) $request->input('email')));
 
             return Limit::perMinute(5)->by(
                 'dashboard-login:'.hash('sha256', $email).':'.$request->ip(),
@@ -40,7 +39,7 @@ class AppServiceProvider extends ServiceProvider
         });
 
         RateLimiter::for('dashboard-forgot-password', static function (Request $request): array {
-            $email = Str::lower(trim((string) $request->input('email')));
+            $email = mb_strtolower(trim((string) $request->input('email')));
 
             return [
                 Limit::perMinute(3)->by('dashboard-forgot-email:'.hash('sha256', $email)),
@@ -57,7 +56,7 @@ class AppServiceProvider extends ServiceProvider
         });
 
         RateLimiter::for('dashboard-verification-resend', static function (Request $request): array {
-            $email = Str::lower(trim((string) $request->input('email')));
+            $email = mb_strtolower(trim((string) $request->input('email')));
             $userId = User::query()->where('email', $email)->value('id');
             $accountKey = $userId === null
                 ? 'email:'.hash('sha256', $email)

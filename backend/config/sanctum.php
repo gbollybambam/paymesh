@@ -7,12 +7,21 @@ use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Laravel\Sanctum\Http\Middleware\AuthenticateSession;
 use Laravel\Sanctum\Sanctum;
 
-$dashboardUrl = (string) env('DASHBOARD_URL', env('APP_URL', 'http://localhost'));
-$dashboardHost = parse_url($dashboardUrl, PHP_URL_HOST);
-$dashboardPort = parse_url($dashboardUrl, PHP_URL_PORT);
-$dashboardDomain = is_string($dashboardHost)
-    ? $dashboardHost.($dashboardPort === null ? '' : ':'.$dashboardPort)
-    : '';
+$dashboardUrls = array_filter([
+    (string) env('DASHBOARD_URL', env('APP_URL', 'http://localhost')),
+    ...array_map(
+        'trim',
+        explode(',', (string) env('DASHBOARD_ADDITIONAL_ORIGINS', '')),
+    ),
+]);
+$dashboardDomains = array_map(static function (string $url): string {
+    $host = parse_url($url, PHP_URL_HOST);
+    $port = parse_url($url, PHP_URL_PORT);
+
+    return is_string($host)
+        ? $host.($port === null ? '' : ':'.$port)
+        : '';
+}, $dashboardUrls);
 
 return [
     'stateful' => array_values(array_unique(array_filter([
@@ -21,7 +30,7 @@ return [
             'localhost,localhost:3000,127.0.0.1,127.0.0.1:8000,::1',
             Sanctum::currentApplicationUrlWithPort(),
         ))),
-        $dashboardDomain,
+        ...$dashboardDomains,
     ]))),
     'guard' => ['web'],
     'expiration' => null,

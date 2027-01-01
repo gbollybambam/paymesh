@@ -229,11 +229,9 @@ class MerchantInvitationService
 
     private function stageDelivery(MerchantInvitation $invitation, User $actor, string $token): void
     {
-        $version = DB::table('email_outbox')
-            ->where('job_type', 'dashboard.invitation_email')
-            ->where('payload->invitation_id', $invitation->getKey())
-            ->count() + 1;
-        $idempotencyKey = 'dashboard-invitation:'.$invitation->getKey().':v'.$version;
+        $keyPrefix = 'dashboard-invitation:'.$invitation->getKey().':';
+        $version = $this->nextOutboxVersion($invitation, $keyPrefix);
+        $idempotencyKey = $keyPrefix.'v'.$version.':'.Str::uuid();
 
         DB::table('email_outbox')->insert([
             'idempotency_key' => $idempotencyKey,
@@ -250,5 +248,29 @@ class MerchantInvitationService
             'created_at' => now(),
             'updated_at' => now(),
         ]);
+    }
+
+    private function nextOutboxVersion(MerchantInvitation $invitation, string $keyPrefix): int
+    {
+        $keys = DB::table('email_outbox')
+            ->where('job_type', 'dashboard.invitation_email')
+            ->where('idempotency_key', 'like', $keyPrefix.'v%')
+            ->pluck('idempotency_key');
+        $maxVersion = 0;
+        $pattern = '/^'.preg_quote($keyPrefix, '/').'v([1-9][0-9]*)(?::|$)/';
+
+        foreach ($keys as $key) {
+            if (! is_string($key) || preg_match($pattern, $key, $matches) !== 1) {
+                continue;
+            }
+
+            $version = filter_var($matches[1], FILTER_VALIDATE_INT);
+
+            if (is_int($version)) {
+                $maxVersion = max($maxVersion, $version);
+            }
+        }
+
+        return $maxVersion + 1;
     }
 }
